@@ -525,3 +525,25 @@ test('a second start of the session starts the counts again and keeps one timer'
   await world.clock.advance(5000)
   expect(world.reads).toBe(1)
 })
+
+test('a category reserved while a delegate runs keeps its answer off the item', async ($, on) => {
+  const { world, finish } = delegating($, on, { isPane: true, settings: { extraReserved: ['permission', 'security'] } })
+  await $.session.start(START)
+  await add($, world, DB)
+  await add($, world, { ...DB, id: 'pick-queue', title: 'Which queue library for the jobs?' })
+  await world.clock.advance(5000)
+  expect((await view($)).running).toBe('pick-db')
+
+  // The same set in another order is no change; one category more is.
+  world.store[`settings:${ROOT}`] = { ...settingsOf(world), extraReserved: ['security', 'permission'] }
+  finish(0, json('Postgres'))
+  await world.clock.advance(2000)
+  expect(saved(world)[0]?.answeredBy).toBe('delegate:generalist')
+  expect((await view($)).running).toBe('pick-queue')
+
+  world.store[`settings:${ROOT}`] = { ...settingsOf(world), extraReserved: ['security', 'permission', 'publish'] }
+  finish(1, json('Redis'))
+  await world.clock.advance(2000)
+  expect(saved(world)[1]?.response).toBeUndefined()
+  expect((await view($)).reasons['pick-queue']).toBe('kept for you: delegation settings changed')
+})

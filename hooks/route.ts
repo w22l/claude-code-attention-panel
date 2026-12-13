@@ -35,7 +35,7 @@ export type RouterDeps = {
   modeChanged: () => Promise<void>
 }
 
-type Job = { id: string; item: ActionItem; seen: string; fp: string; mode: Settings['mode'] }
+type Job = { id: string; item: ActionItem; seen: string; fp: string; mode: Settings['mode']; extraReserved: Settings['extraReserved'] }
 type Verdicts = Record<string, { fp: string; verdict: Verdict }>
 
 const MAX_FAILURES = 3
@@ -296,7 +296,7 @@ async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
     if (verdict.route === 'owner') reasons[item.id] = verdict.reason
     else {
       delete reasons[item.id]
-      queue.push({ id: item.id, item, seen: deps.shownOf(item), fp, mode: settings.mode })
+      queue.push({ id: item.id, item, seen: deps.shownOf(item), fp, mode: settings.mode, extraReserved: settings.extraReserved })
     }
   }
   await mirror($)
@@ -316,11 +316,16 @@ async function keep($: EngineInterface, root: string, job: Job, reason: string):
   if (isCurrent) reasons[job.id] = reason
 }
 
+// The same categories, in any order.
+const isSameSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every(c => b.includes(c))
+
 // Why a job may not go on now, from settings read fresh: undefined when it may.
 function stopOf(settings: Settings, job: Job): string | undefined {
   if (settings.mode === 'off') return 'kept for you: delegation off'
-  // Judged under other settings (a category allowed in full, and the mode is now partial).
-  if (settings.mode !== job.mode || settings.ownerOnly.includes(job.id)) return 'kept for you: delegation settings changed'
+  // Judged under other settings (a category allowed in full and the mode now partial, or a category reserved since).
+  if (settings.mode !== job.mode || !isSameSet(settings.extraReserved, job.extraReserved) || settings.ownerOnly.includes(job.id)) {
+    return 'kept for you: delegation settings changed'
+  }
   if (pausedBy) return 'kept for you: delegation paused'
   if (isElsewhere) return 'kept for you: delegation runs in another session'
 
