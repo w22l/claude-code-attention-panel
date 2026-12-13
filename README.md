@@ -13,6 +13,7 @@ The list keeps itself: the mod tells Claude about it in every project, gives Cla
 - [How it works](#how-it-works)
 - [Requirements](#requirements)
 - [Step-by-step guide](#step-by-step-guide)
+- [Keyboard](#keyboard)
 - [File format](#file-format)
 - [Options](#options)
 - [Troubleshooting](#troubleshooting)
@@ -209,6 +210,25 @@ In the mobile app, which draws no fields yet, the buttons work and a `text` item
 ### 7. Use it in another project
 
 Nothing to install again if you chose user scope. Repeat steps 2 and 4 in the other project. Each project's pane shows only that project's list.
+
+## Keyboard
+
+`/attention` gives the pane the keyboard and starts on the first unanswered item. The item that has the keyboard is marked with `▶` and drawn inside a border; the other items keep the same layout.
+
+Keys act only on that item, so a key never answers another one:
+
+| Key | What it does |
+|---|---|
+| `y` / `n` | Yes and no on a yes-or-no item. An item with one button (**Done**, **Reviewed**) takes `y` only |
+| `1`–`8` | The options in order: picks one, or ticks and unticks it on a several-at-once item |
+| `s` | Sends the ticks (once at least one is ticked) |
+| `r` | **Reply…** |
+| Enter | Presses the focused button, or sends what you typed in a field |
+| Tab / Shift+Tab | Moves to the next or previous control, and on to the next item |
+
+The hint line at the bottom of the pane lists only the keys the item has right now. While a reply field is open the item has no shortcuts, so what you type is never taken for a key. The mobile app has no keyboard use.
+
+One limit: moving the keyboard to the first item when you run `/attention` could not be checked by the tests.
 
 ## File format
 
