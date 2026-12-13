@@ -434,3 +434,13 @@ reopens an item, and all of these appear in the log.
 - One session per project delegates; the budget and a pause reset with each session.
 - Delegated answers are told to Claude even when `tellClaude` is off.
 - `blocked` items are gated like any other; only `sign-off` counts as a permission request.
+
+## Amendment, 2026-12-13: the panel runs the delegate (owner's decision)
+
+Review found that an answer the delegate writes to a file in its run folder can be overwritten by any process running as the owner, including Claude's shell, before the panel reads it. The owner chose: **the panel runs the delegate itself, and the cmux pane only shows progress.**
+
+- The panel starts opencode with `$.process.spawn` (same arguments, `--standalone`, `OPENCODE_CONFIG`, working folder and deny-all policy as before) and reads its output from the stream it owns. The answer is taken only from that stream; no answer or exit file is read.
+- As output arrives the panel appends it to `progress.log` in the run folder. When cmux is present the panel opens a split running `tail -f` on that file, so the owner can watch; the pane is closed with `--force` when the run ends. A pane that fails to open does not stop the run.
+- The time limit applies to the spawned process; at the limit the panel stops it and the item goes to the owner.
+- The integrity re-check of persona.md, item.json and opencode.json stays.
+- What this does not fix: Claude runs as the owner's OS user, so a deliberate attempt could still, for example, replace the opencode program. Only an OS sandbox or a separate account closes that; it is outside phase 1 and the README says so.
