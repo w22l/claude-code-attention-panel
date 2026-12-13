@@ -279,6 +279,13 @@ async function onSave($: EngineInterface, deps: SetupDeps): Promise<void> {
     if (isOn(d, 'isNew') && persona === undefined) return void (await refuse($, BAD_NAME))
     if (persona && isOn(d, 'isNew') && personas.some(p => p.name === persona.name)) return void (await refuse($, NAME_TAKEN))
     const mode = MODES.find(m => m === d.mode) ?? 'off'
+    // Saved first: the settings that name it start a routing pass, which must find it.
+    // A save the settings then refuse leaves the persona, and the owner is told why.
+    if (persona && (isOn(d, 'isNew') || persona.model !== personas.find(p => p.name === persona.name)?.model)) {
+      await savePersona($, persona)
+      // Saved, it is no longer new: a Save again after a refusal picks it rather than refusing its name.
+      if (isOn(d, 'isNew')) await setDraft($, { isNew: '', persona: persona.name })
+    }
     const why = await deps.change(s => ({
       ...s,
       mode,
@@ -289,8 +296,6 @@ async function onSave($: EngineInterface, deps: SetupDeps): Promise<void> {
       extraReserved: [...s.extraReserved.filter(c => !EXTRA.includes(c)), ...EXTRA.filter(c => isOn(d, `reserve:${c}`))],
     }))
     if (why !== undefined) return void (await refuse($, why))
-    // Written only once the settings are: a refused save leaves nothing half-done.
-    if (persona && (isOn(d, 'isNew') || persona.model !== personas.find(p => p.name === persona.name)?.model)) await savePersona($, persona)
     await update($, setup, () => null)
     await $.ui.toast('Delegation settings saved.')
   } catch {

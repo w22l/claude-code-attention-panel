@@ -440,7 +440,8 @@ test('a new persona may not take the name of an existing one', async ($, on) => 
   await ui.unmount()
 })
 
-test('a save the settings refuse writes no persona either', async ($, on) => {
+// Gemini G3: the persona is saved first, so a routing pass the settings kick finds it.
+test('G3: a save the settings refuse still keeps the new persona', async ($, on) => {
   const world = world0($, on)
   await $.session.start(START)
   const { ui } = await openSetup($, world)
@@ -459,9 +460,14 @@ test('a save the settings refuse writes no persona either', async ($, on) => {
   await next(ui, world, 'setup-save')
 
   expect(await ui.find({ type: 'Text', text: /cannot be read now/ })).toBeDefined()
-  expect(world.store.personas).toBeUndefined()
+  expect(personasOf(world).map(p => p.name)).toContain('tax-advisor')
   expect(world.store[`settings:${ROOT}`]).toBeUndefined()
   expect(await stepOf(ui)).toBe('Setup, step 6 of 6: summary')
+  // Once the list is repaired, Save again works: the persona is not refused as taken.
+  world.text = '[]'
+  await next(ui, world, 'setup-save')
+  expect(settingsOf(world).persona).toBe('tax-advisor')
+  expect(personasOf(world).filter(p => p.name === 'tax-advisor').length).toBe(1)
   await ui.unmount()
 })
 
@@ -504,4 +510,35 @@ test('a list that fails to read for a reason other than being missing keeps dele
   world.text = undefined
   expect((await $.command.run(mode('mode partial'))).text).toBe('Delegation is now partial.')
   expect(settingsOf(world).backlog).toEqual([])
+})
+
+test('G3: Save writes the new persona before the settings that name it', async ($, on) => {
+  const world = world0($, on)
+  await $.session.start(START)
+  await world.clock.settle()
+  const order: string[] = []
+  world.store = new Proxy(world.store, {
+    set(target, key, value) {
+      if (key === 'personas' || key === `settings:${ROOT}`) order.push(key)
+      target[key as string] = value
+
+      return true
+    },
+  })
+  const { ui } = await openSetup($, world)
+  await next(ui, world, 'mode:partial')
+  await next(ui, world)
+  await next(ui, world, 'persona:new')
+  await next(ui, world)
+  await ui.input({ key: 'new-name', text: 'tax-advisor', kind: 'change' })
+  await ui.input({ key: 'new-field', text: 'corporate tax' })
+  await ui.input({ key: 'new-values', text: 'accuracy' })
+  await ui.input({ key: 'new-escalate', text: 'deadlines' })
+  for (let i = 0; i < 3; i++) await next(ui, world)
+  await next(ui, world, 'setup-save')
+
+  expect(settingsOf(world).persona).toBe('tax-advisor')
+  expect(order[0]).toBe('personas')
+  expect(order).toContain(`settings:${ROOT}`)
+  await ui.unmount()
 })
