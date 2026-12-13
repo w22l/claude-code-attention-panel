@@ -31,8 +31,8 @@ const settingsOf = (world: World): Settings => world.store[`settings:${ROOT}`] a
 const argvs = (calls: string[][], first: string): string[][] => calls.filter(argv => argv[0] === first)
 
 // A world with delegation on. Commands go to `calls`; opencode answers with
-// `reply` (headless, since cmux opens no pane) unless `isPane`, when cmux opens
-// a pane and the test finishes each run by hand with `finish`.
+// `reply` at once, unless `isPane`, when cmux opens a pane and each run's
+// opencode writes nothing until the test finishes it by hand with `finish`.
 function delegating($: unknown, on: Parameters<typeof session>[0], options: { initial?: string; settings?: Entry; isPane?: boolean; reply?: () => ProcessRunResult } = {}) {
   const world = session(on, options.initial ?? '[]', NOW)
   on('state.set', (_, e, next) => {
@@ -58,12 +58,18 @@ function delegating($: unknown, on: Parameters<typeof session>[0], options: { in
 
     return ran('', 1)
   }
-  const finish = (index: number, output: string, exit = '0\n') => {
-    const dir = dirs[index] ?? ''
-    world.files[`${dir}/answer.txt`] = output
-    world.files[`${dir}/error.txt`] = ''
-    world.files[`${dir}/exit.txt`] = exit
+  // Each held run, in the order they started: what releases its output.
+  const held: Array<(output: string) => void> = []
+  if (options.isPane) {
+    world.spawn = async function* (request) {
+      calls.push([...request.argv])
+      const output = await new Promise<string>(resolve => held.push(resolve))
+      yield { stream: 'stdout' as const, text: output }
+
+      return { code: 0, signal: null }
+    }
   }
+  const finish = (index: number, output: string) => held[index]?.(output)
 
   return { world, calls, dirs, finish }
 }
@@ -244,7 +250,11 @@ test('three failures in a row pause delegation', async ($, on) => {
 })
 
 test('a missing opencode turns delegation off', async ($, on) => {
-  const { world, calls } = delegating($, on, { reply: () => ran('', 127, 'sh: opencode: command not found') })
+  const { world, calls } = delegating($, on, {
+    reply: () => {
+      throw new Error('spawn opencode ENOENT')
+    },
+  })
   await $.session.start(START)
   await add($, world, DB)
   await world.clock.advance(5000)
@@ -307,6 +317,36 @@ test('only one delegate runs at a time', async ($, on) => {
   await world.clock.advance(2000)
   expect(saved(world)[1]?.selected).toEqual(['Redis'])
   expect(world.prompts).toEqual([told('generalist', 'pick-db'), told('generalist', 'pick-queue')])
+})
+
+test('the time limit stops the delegate the panel started', async ($, on) => {
+  const { world, calls } = delegating($, on, { isPane: true, settings: { timeLimitSec: 60 } })
+  const seen: string[] = []
+  // opencode says one thing, then nothing more until it is killed.
+  world.spawn = async function* (request, signal) {
+    calls.push([...request.argv])
+    try {
+      yield { stream: 'stdout' as const, text: 'Thinking...\n' }
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve()))
+      seen.push('killed')
+    } finally {
+      seen.push('ended')
+    }
+
+    return { code: null, signal: 'SIGTERM' }
+  }
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  expect((await view($)).running).toBe('pick-db')
+  expect(seen).toEqual([])
+
+  await world.clock.advance(60_000)
+  expect(seen).toEqual(['killed', 'ended'])
+  expect(logOf(world).at(-1)).toMatchObject({ id: 'pick-db', outcome: 'timeout' })
+  expect(saved(world)[0]?.response).toBeUndefined()
+  expect(argvs(calls, 'cmux').filter(argv => argv[1] === 'close-surface')).toEqual([['cmux', 'close-surface', '--surface', '7', '--force']])
+  expect((await view($)).running).toBeUndefined()
 })
 
 test('a step only the owner can take is never delegated', async ($, on) => {

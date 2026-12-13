@@ -1,4 +1,4 @@
-import type { EngineInterface, ProcessRunInit, ProcessRunResult } from 'claude-code'
+import type { EngineInterface, ProcessRunInit, ProcessRunResult, ProcessSpawnChunk, ProcessSpawnRequest, ProcessSpawnResult } from 'claude-code'
 
 export type ClassifyCall = { text: string; labels: readonly string[]; options?: { model?: string } }
 
@@ -31,6 +31,30 @@ export const ran = (stdout = '', exitCode = 0, stderr = ''): ProcessRunResult =>
 // Lets every pending promise chain run on before the test looks again.
 export async function settle(rounds = 20): Promise<void> {
   for (let i = 0; i < rounds; i++) await new Promise<void>(resolve => resolve())
+}
+
+export type SpawnRun = AsyncGenerator<ProcessSpawnChunk, ProcessSpawnResult>
+
+// A child that writes `chunks` (stdout unless marked) and exits with `code`.
+export async function* streamed(chunks: Array<string | ProcessSpawnChunk>, code: number | null = 0, signal: string | null = null): SpawnRun {
+  for (const chunk of chunks) yield typeof chunk === 'string' ? { stream: 'stdout', text: chunk } : chunk
+  await settle()
+
+  return { code, signal }
+}
+
+// A child that cannot start: its first pull rejects with `why`.
+export async function* unstartable(why: string): SpawnRun {
+  await settle()
+  throw new Error(why)
+}
+
+// A child that writes `chunks` and then says nothing more until it is stopped.
+export async function* silent(chunks: string[] = []): SpawnRun {
+  for (const text of chunks) yield { stream: 'stdout', text }
+  await new Promise<never>(() => undefined)
+
+  return { code: 0, signal: null }
 }
 
 type Pending = { at: number; period?: number; fn: () => void; isCancelled: boolean }
@@ -74,6 +98,7 @@ export function fakeClock(start = 1_000_000) {
 // undefined, or an Error to throw. Every classify call is recorded, in order.
 // Also: `env.get` (HOME is `home`), `fs.read`/`write`/`list` over `files`,
 // `process.run` answered by `exec` (which may throw) and recorded in `runs`,
+// `process.spawn` answered by `child` and recorded in `spawns`,
 // and a `clock` the test advances.
 export function fakeEngine(
   reply: string | undefined | Error = undefined,
@@ -88,6 +113,11 @@ export function fakeEngine(
     home: opts.home ?? ('/home/me' as string | undefined),
     runs: [] as RunCall[],
     exec: (_argv: string[], _init?: ProcessRunInit): ProcessRunResult | Promise<ProcessRunResult> => ran(),
+    // `process.spawn`: each request recorded, its child made by `child`, and
+    // every `return()` on a stream (what stops the child) counted.
+    spawns: [] as ProcessSpawnRequest[],
+    child: (_request: ProcessSpawnRequest): SpawnRun => streamed([]),
+    stops: 0,
     clock: fakeClock(),
     engine: undefined as unknown as EngineInterface,
   }
@@ -131,6 +161,45 @@ export function fakeEngine(
       fake.runs.push({ argv: [...argv], init })
 
       return fake.exec([...argv], init)
+    },
+    spawn: (request: ProcessSpawnRequest) => {
+      fake.spawns.push(request)
+      const child = fake.child(request)
+      let settled: (result: ProcessSpawnResult) => void = () => undefined
+      let failed: (why: unknown) => void = () => undefined
+      const result = new Promise<ProcessSpawnResult>((resolve, reject) => {
+        settled = resolve
+        failed = reject
+      })
+      const stream = (async function* () {
+        try {
+          const ended = yield* child
+          settled(ended)
+
+          return ended
+        } catch (why) {
+          failed(why)
+          throw why
+        }
+      })()
+      // A stop is counted when asked for, even while a pull waits on a silent child.
+      // (A wrapper: the generator's own methods cannot be replaced here.)
+      const handle = {
+        next: () => stream.next(),
+        throw: (why: unknown) => stream.throw(why),
+        return: (value: ProcessSpawnResult) => {
+          fake.stops += 1
+          failed(new Error('closed'))
+
+          return stream.return(value)
+        },
+        [Symbol.asyncIterator]() {
+          return handle
+        },
+        result,
+      }
+
+      return handle
     },
   }
   const clock = {

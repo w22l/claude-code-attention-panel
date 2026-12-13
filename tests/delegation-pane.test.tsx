@@ -15,7 +15,7 @@ const REASON = 'It is the team standard.'
 
 const ran = (stdout = '', exitCode = 0): ProcessRunResult => ({ exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false })
 
-// A world with delegation on; opencode answers at once (headless, since cmux opens no pane).
+// A world with delegation on; opencode answers at once, and cmux opens no pane.
 function delegating(on: Parameters<typeof session>[0], options: { initial?: string; settings?: Entry } = {}) {
   const world = session(on, options.initial ?? '[]', NOW)
   world.store[`settings:${ROOT}`] = { mode: 'partial', ...options.settings }
@@ -192,7 +192,11 @@ test('the paused band resumes delegation', async ($, on) => {
 
 test('a missing opencode is shown with no Resume', async ($, on) => {
   const world = delegating(on)
-  world.exec = argv => (argv[0] === 'opencode' ? { ...ran('', 127), stderr: 'sh: opencode: command not found' } : argv[0] === 'cmux' && argv[1] === 'new-split' ? ran('', 1) : ran())
+  world.exec = argv => {
+    if (argv[0] === 'opencode') throw new Error('spawn opencode ENOENT')
+
+    return argv[0] === 'cmux' && argv[1] === 'new-split' ? ran('', 1) : ran()
+  }
   await $.session.start(START)
   await add($, world, DB)
   await world.clock.advance(5000)

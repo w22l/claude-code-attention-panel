@@ -31,7 +31,7 @@ const mode = (args: string) => ({ ...ATTENTION, args })
 const views = new WeakMap<object, DelegationView>()
 
 // A session whose commands answer as asked: `ollama list` prints `ollama`, opencode
-// answers `reply` headless (cmux opens no pane).
+// answers `reply` at once (cmux opens no pane).
 function world0($: unknown, on: Parameters<typeof session>[0], options: { initial?: string; settings?: Entry; ollama?: string; reply?: string } = {}) {
   const world = session(on, options.initial ?? '[]', NOW)
   on('state.set', (_, e, next) => {
@@ -262,7 +262,7 @@ test('an invalid typed model is refused with a message', async ($, on) => {
 
 test('the model test runs the delegate on a dummy item', async ($, on) => {
   const world = world0($, on)
-  // cmux opens a pane, and the run ends when the test writes its files.
+  // cmux opens a pane, and opencode answers when the test lets it.
   const dirs: string[] = []
   world.exec = argv => {
     if (argv[0] === 'mkdir') dirs.push(argv[argv.length - 1] ?? '')
@@ -270,6 +270,15 @@ test('the model test runs the delegate on a dummy item', async ($, on) => {
     if (argv[0] === 'ollama') return ran('', 1)
 
     return ran()
+  }
+  let answer: (output: string) => void = () => undefined
+  world.spawn = async function* () {
+    const output = await new Promise<string>(resolve => {
+      answer = resolve
+    })
+    yield { stream: 'stdout' as const, text: output }
+
+    return { code: 0, signal: null }
   }
   await $.session.start(START)
   const { ui } = await openSetup($, world)
@@ -284,9 +293,7 @@ test('the model test runs the delegate on a dummy item', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: 'Testing…' })).toBeDefined()
   const dir = dirs[0] ?? ''
   expect(dir).toMatch(/^\/home\/me\/.+\/setup-test-\d+$/)
-  world.files[`${dir}/answer.txt`] = `${JSON.stringify({ answer: 'A', reasoning: 'First.' })}\n`
-  world.files[`${dir}/error.txt`] = ''
-  world.files[`${dir}/exit.txt`] = '0\n'
+  answer(`${JSON.stringify({ answer: 'A', reasoning: 'First.' })}\n`)
   await world.clock.advance(5000)
 
   expect(await ui.find({ type: 'Text', text: /^Test answer: A in \d+ s$/ })).toBeDefined()

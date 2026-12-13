@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { INSTRUCTION, POLICY, checkAnswer, runDelegate, sweepRuns } from '../hooks/delegate'
 import type { ActionItem, Persona } from '../types'
-import { fakeEngine, ran, settle } from './fake-engine'
+import { fakeEngine, ran, settle, silent, streamed, unstartable } from './fake-engine'
 
 const CHOICE: ActionItem = {
   id: 'pick-db',
@@ -26,48 +26,163 @@ const dirOf = (fake: ReturnType<typeof fakeEngine>): string => {
 
 const quoteSh = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`
 
-// The script the pane runs: what sh -c is given in the split's --command.
-const innerOf = (fake: ReturnType<typeof fakeEngine>): string => {
-  const command = fake.runs.find(r => r.argv[1] === 'new-split')!.argv[6]!
-  const wrapped = /^sh -c '(.*)'$/s.exec(command)![1]!
+const splitOf = (fake: ReturnType<typeof fakeEngine>) => fake.runs.find(r => r.argv[0] === 'cmux' && r.argv[1] === 'new-split')
+const closesOf = (fake: ReturnType<typeof fakeEngine>) => fake.runs.filter(r => r.argv[0] === 'cmux' && r.argv[1] === 'close-surface').map(r => r.argv)
 
-  return wrapped.replaceAll("'\\''", "'")
-}
-
-// A fake whose cmux split succeeds; other commands succeed with no output.
-const paneFake = (home?: string) => {
+// A fake whose cmux split succeeds and whose opencode writes `chunks` and exits 0.
+const paneFake = (chunks: string[] = [`${json('B')}\n`], home?: string) => {
   const fake = fakeEngine(undefined, home === undefined ? {} : { home })
   fake.exec = argv => (argv[0] === 'cmux' && argv[1] === 'new-split' ? SPLIT_OK : ran())
+  fake.child = () => streamed(chunks)
 
   return fake
 }
 
-const finish = (fake: ReturnType<typeof fakeEngine>, answer: string, exit = '0\n', error = '') => {
-  const dir = dirOf(fake)
-  fake.files[`${dir}/answer.txt`] = answer
-  fake.files[`${dir}/error.txt`] = error
-  fake.files[`${dir}/exit.txt`] = exit
-}
+test('the answer comes from the stream the panel owns', async () => {
+  const fake = paneFake(['Thinking...\n', `${json('B')}\n`])
+  // Something else writes an answer file into the run folder: it is never read.
+  fake.child = () =>
+    (async function* () {
+      const dir = dirOf(fake)
+      fake.files[`${dir}/answer.txt`] = `${json('C', 'Forged.')}\n`
+      fake.files[`${dir}/exit.txt`] = '0\n'
+      yield* streamed(['Thinking...\n', `${json('B')}\n`])
 
-test('a valid answer comes back from the cmux pane', async () => {
-  const fake = paneFake()
-  const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
-  await settle()
-  finish(fake, json('B'))
-  await fake.clock.advance(2000)
-  const result = await running
+      return { code: 0, signal: null }
+    })()
+  const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
   expect(result.outcome).toBe('answered')
   expect(result.reply).toEqual({ selected: ['B'] })
   expect(result.reasoning).toBe('Fits.')
-  expect(result.durationMs).toBe(2000)
-  const close = fake.runs.find(r => r.argv[0] === 'cmux' && r.argv[1] === 'close-surface')
-  expect(close?.argv).toEqual(['cmux', 'close-surface', '--surface', '7', '--force'])
+  const dir = dirOf(fake)
+  for (const name of ['answer.txt', 'exit.txt', 'error.txt']) expect(fake.written.some(w => w.path === `${dir}/${name}`)).toBe(false)
+  // The only command opencode gets is the spawn; nothing polls.
+  expect(fake.runs.some(r => r.argv[0] === 'opencode' || r.argv[0] === 'sh')).toBe(false)
+  expect(fake.clock.timers.filter(t => !t.isCancelled)).toEqual([])
 })
 
-test('the policy file and absolute paths are always handed over', async () => {
+test('a forged answer file alone answers nothing', async () => {
+  const fake = paneFake(['no answer here\n'])
+  fake.child = () =>
+    (async function* () {
+      fake.files[`${dirOf(fake)}/answer.txt`] = `${json('C', 'Forged.')}\n`
+      yield* streamed(['no answer here\n'])
+
+      return { code: 0, signal: null }
+    })()
+  const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  expect(result.outcome).toBe('invalid')
+  expect(result.reply).toBeUndefined()
+})
+
+test('progress is written for the pane to show', async () => {
   const fake = paneFake()
-  const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
-  await settle()
+  fake.child = () => streamed(['Thinking', ' about it...\n', { stream: 'stderr', text: 'loading model\n' }, `${json('A')}\n`])
+  const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  expect(result.outcome).toBe('answered')
+  const dir = dirOf(fake)
+  // Everything the child wrote reaches the log, in order; only stdout is judged.
+  expect(fake.files[`${dir}/progress.log`]).toBe(`Thinking about it...\nloading model\n${json('A')}\n`)
+  expect(splitOf(fake)?.argv).toEqual(['cmux', 'new-split', 'right', '--focus', 'false', '--command', `tail -f '${dir}/progress.log'`])
+  expect(closesOf(fake)).toEqual([['cmux', 'close-surface', '--surface', '7', '--force']])
+  // The log exists before the pane starts following it.
+  const first = fake.written.findIndex(w => w.path === `${dir}/progress.log`)
+  expect(first >= 0).toBe(true)
+  expect(fake.written[first]?.text).toBe('')
+})
+
+test('a progress log that cannot be written does not stop the run', async () => {
+  const fake = paneFake()
+  const write = fake.engine.fs.write
+  ;(fake.engine.fs as { write: typeof write }).write = async (path, text) => {
+    if (path.endsWith('/progress.log')) throw new Error('EACCES')
+
+    return write(path, text)
+  }
+  const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  expect(result.outcome).toBe('answered')
+  expect(closesOf(fake).length).toBe(1)
+})
+
+test('no cmux still answers', async () => {
+  for (const split of ['throws', 'refuses'] as const) {
+    const fake = paneFake()
+    fake.exec = argv => {
+      if (argv[0] === 'cmux') {
+        if (split === 'throws') throw new Error('spawn cmux ENOENT')
+
+        return ran('', 1, 'not in cmux')
+      }
+
+      return ran()
+    }
+    const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+    expect(result.outcome).toBe('answered')
+    expect(result.reply).toEqual({ selected: ['B'] })
+    expect(closesOf(fake)).toEqual([])
+  }
+})
+
+test('a banner line before OK still finds the pane to close', async () => {
+  const fake = paneFake()
+  fake.exec = argv => (argv[1] === 'new-split' ? ran('cmux 1.2: note\nOK surface:9 workspace:1\n') : ran())
+  expect((await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })).outcome).toBe('answered')
+  expect(closesOf(fake)).toEqual([['cmux', 'close-surface', '--surface', '9', '--force']])
+})
+
+test('the time limit stops the process', async () => {
+  const fake = paneFake()
+  fake.child = () => silent(['Thinking...\n'])
+  let isSettled = false
+  const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 }).then(result => {
+    isSettled = true
+
+    return result
+  })
+  await fake.clock.advance(299_000)
+  expect(isSettled).toBe(false)
+  expect(fake.stops).toBe(0)
+  expect(closesOf(fake)).toEqual([])
+  await fake.clock.advance(1000)
+  const result = await running
+  expect(result.outcome).toBe('timeout')
+  expect(result.durationMs).toBe(300_000)
+  expect(result.reply).toBeUndefined()
+  // The stream is told to stop, which kills the child, and the pane is closed.
+  expect(fake.stops).toBe(1)
+  expect(closesOf(fake)).toEqual([['cmux', 'close-surface', '--surface', '7', '--force']])
+})
+
+test('a missing opencode is reported', async () => {
+  const fake = paneFake()
+  fake.child = () => unstartable('spawn opencode ENOENT')
+  const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  expect(result.outcome).toBe('failed')
+  expect(result.isOpencodeMissing).toBe(true)
+  expect(closesOf(fake).length).toBe(1)
+
+  const other = paneFake()
+  other.child = () => unstartable('EACCES: permission denied')
+  const denied = await runDelegate(other.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  expect(denied.outcome).toBe('failed')
+  expect(denied.isOpencodeMissing).toBeUndefined()
+})
+
+test('a non-zero exit or a signal fails', async () => {
+  for (const [code, signal] of [[1, null], [null, 'SIGKILL']] as const) {
+    const fake = paneFake()
+    fake.child = () => streamed([`${json('B')}\n`, { stream: 'stderr', text: 'Error: model not found\n' }], code, signal)
+    const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+    expect(result.outcome).toBe('failed')
+    expect(result.reply).toBeUndefined()
+    expect(result.isOpencodeMissing).toBeUndefined()
+    expect(closesOf(fake).length).toBe(1)
+  }
+})
+
+test('the spawn gets the policy and absolute paths', async () => {
+  const fake = paneFake()
+  expect((await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })).outcome).toBe('answered')
   const dir = dirOf(fake)
   expect(dir.startsWith('/home/me/.claude/attention-panel/runs/pick-db-')).toBe(true)
   expect(fake.runs[0]?.argv).toEqual(['mkdir', '-p', dir])
@@ -80,40 +195,59 @@ test('the policy file and absolute paths are always handed over', async () => {
     answer_type: 'choice',
     options: ['A', 'B', 'C'],
   })
-  const sh = innerOf(fake)
-  const files = [...sh.matchAll(/--file '([^']*)'/g)].map(m => m[1]!)
-  expect(files).toEqual([`${dir}/persona.md`, `${dir}/item.json`])
-  for (const path of files) expect(path.startsWith('/home/me/')).toBe(true)
-  expect(sh.startsWith(`cd '${dir}' && OPENCODE_CONFIG='${dir}/opencode.json' opencode run --standalone -m 'ollama/qwen' `)).toBe(true)
-  expect(sh).toContain(`> '${dir}/answer.txt' 2>'${dir}/error.txt'; echo $? > '${dir}/exit.txt'`)
-  expect(sh).toContain(`'${INSTRUCTION}'`)
-  const split = fake.runs.find(r => r.argv[1] === 'new-split')
-  expect(split?.argv.slice(0, 6)).toEqual(['cmux', 'new-split', 'right', '--focus', 'false', '--command'])
-  expect(split?.argv[6]).toBe(`sh -c ${quoteSh(sh)}`)
-  expect(fake.files[`${dir}/run.sh`]).toBeUndefined()
-  finish(fake, json('A'))
-  await fake.clock.advance(2000)
-  expect((await running).outcome).toBe('answered')
+  expect(fake.spawns).toEqual([
+    {
+      argv: ['opencode', 'run', '--standalone', '-m', 'ollama/qwen', '--file', `${dir}/persona.md`, '--file', `${dir}/item.json`, INSTRUCTION],
+      cwd: dir,
+      env: { OPENCODE_CONFIG: `${dir}/opencode.json` },
+      input: '',
+    },
+  ])
 })
 
-test('a quote in the id or model cannot break the pane command', async () => {
-  const fake = paneFake("/Users/o'neil smith")
+test('a quote in the home, id or model cannot break the pane command', async () => {
+  const fake = paneFake([`${json('C')}\n`], "/Users/o'neil smith")
   const item = { ...CHOICE, id: "a'b c" }
-  const running = runDelegate(fake.engine, { item, persona: { ...PERSONA, model: "x'y" }, timeLimitSec: 300 })
-  await settle()
+  const result = await runDelegate(fake.engine, { item, persona: { ...PERSONA, model: "x'y" }, timeLimitSec: 300 })
+  expect(result.reply).toEqual({ selected: ['C'] })
   const dir = dirOf(fake)
   const name = dir.slice(dir.lastIndexOf('/') + 1)
   expect(name.startsWith('a_b_c-')).toBe(true)
   expect(name).toMatch(/^[A-Za-z0-9_-]+$/)
-  const sh = innerOf(fake)
-  expect(sh).toContain(`-m 'x'\\''y'`)
-  const quoted = `'/Users/o'\\''neil smith/.claude/attention-panel/runs/${name}`
-  expect(sh.startsWith(`cd ${quoted}' && `)).toBe(true)
-  const split = fake.runs.find(r => r.argv[1] === 'new-split')
-  expect(split?.argv[6]).toBe(`sh -c ${quoteSh(sh)}`)
-  finish(fake, json('C'))
-  await fake.clock.advance(2000)
-  expect((await running).reply).toEqual({ selected: ['C'] })
+  const command = splitOf(fake)!.argv[6]!
+  expect(command).toBe(`tail -f ${quoteSh(`${dir}/progress.log`)}`)
+  expect(command).toBe(`tail -f '/Users/o'\\''neil smith/.claude/attention-panel/runs/${name}/progress.log'`)
+  // As sh reads it: two words, the path whole.
+  expect(words(command)).toEqual(['tail', '-f', `${dir}/progress.log`])
+  // The model goes to opencode as one argument, never through a shell.
+  expect(fake.spawns[0]?.argv.slice(3, 5)).toEqual(['-m', "x'y"])
+})
+
+test('changed run files void the answer', async () => {
+  for (const name of ['persona.md', 'item.json', 'opencode.json']) {
+    const fake = paneFake()
+    fake.child = () =>
+      (async function* () {
+        fake.files[`${dirOf(fake)}/${name}`] += ' '
+        yield* streamed([`${json('B')}\n`])
+
+        return { code: 0, signal: null }
+      })()
+    const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+    expect(result.outcome).toBe('invalid')
+    expect(result.why).toBe('run files changed')
+    expect(result.reply).toBeUndefined()
+  }
+  // A run file that cannot be read back counts as changed.
+  const gone = paneFake()
+  gone.child = () =>
+    (async function* () {
+      delete gone.files[`${dirOf(gone)}/item.json`]
+      yield* streamed([`${json('B')}\n`])
+
+      return { code: 0, signal: null }
+    })()
+  expect((await runDelegate(gone.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })).why).toBe('run files changed')
 })
 
 test('chatter before the JSON is ignored and the last JSON line wins', () => {
@@ -180,96 +314,11 @@ test('escalate comes back as escalated with its reasoning', async () => {
     reasoning: 'Needs the owner.',
     why: 'the delegate escalated',
   })
-  const fake = paneFake()
-  const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
-  await settle()
-  finish(fake, `chatter\n${json('escalate', 'Needs the owner.')}\n`)
-  await fake.clock.advance(2000)
-  const result = await running
+  const fake = paneFake([`chatter\n${json('escalate', 'Needs the owner.')}\n`])
+  const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
   expect(result.outcome).toBe('escalated')
   expect(result.reasoning).toBe('Needs the owner.')
   expect(result.reply).toBeUndefined()
-})
-
-test('a pane that never finishes is closed by force at the time limit', async () => {
-  const fake = paneFake()
-  const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
-  await settle()
-  // exit.txt made by the shell but not yet written counts as still running.
-  fake.files[`${dirOf(fake)}/exit.txt`] = ''
-  await fake.clock.advance(299_000)
-  expect(fake.runs.some(r => r.argv[1] === 'close-surface')).toBe(false)
-  await fake.clock.advance(1000)
-  const result = await running
-  expect(result.outcome).toBe('timeout')
-  expect(result.durationMs).toBe(300_000)
-  const closes = fake.runs.filter(r => r.argv[1] === 'close-surface')
-  expect(closes.map(r => r.argv)).toEqual([['cmux', 'close-surface', '--surface', '7', '--force']])
-  // Nothing polls on after the run is settled.
-  const before = fake.runs.length
-  await fake.clock.advance(10_000)
-  expect(fake.runs.length).toBe(before)
-})
-
-test('a non-zero exit in the pane fails, and a missing opencode is named', async () => {
-  const fake = paneFake()
-  const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
-  await settle()
-  finish(fake, '', '127\n', 'sh: opencode: command not found\n')
-  await fake.clock.advance(2000)
-  const result = await running
-  expect(result.outcome).toBe('failed')
-  expect(result.isOpencodeMissing).toBe(true)
-  expect(fake.runs.some(r => r.argv[1] === 'close-surface')).toBe(true)
-
-  const other = paneFake()
-  const second = runDelegate(other.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
-  await settle()
-  finish(other, '', '1\n', 'Error: model not found\n')
-  await other.clock.advance(2000)
-  const failed = await second
-  expect(failed.outcome).toBe('failed')
-  expect(failed.isOpencodeMissing).toBeUndefined()
-})
-
-test('without cmux the delegate runs headless', async () => {
-  for (const split of ['throws', 'refuses'] as const) {
-    const fake = fakeEngine()
-    fake.exec = (argv, init) => {
-      if (argv[0] === 'cmux') {
-        if (split === 'throws') throw new Error('spawn cmux ENOENT')
-
-        return ran('', 1, 'not in cmux')
-      }
-      if (argv[0] === 'opencode') return ran(`thinking\n${json('A', 'Plain.')}\n`)
-
-      return ran()
-    }
-    const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 120 })
-    expect(result.outcome).toBe('answered')
-    expect(result.reply).toEqual({ selected: ['A'] })
-    const dir = dirOf(fake)
-    const call = fake.runs.find(r => r.argv[0] === 'opencode')
-    expect(call?.argv).toEqual(['opencode', 'run', '--standalone', '-m', 'ollama/qwen', '--file', `${dir}/persona.md`, '--file', `${dir}/item.json`, INSTRUCTION])
-    expect(call?.init?.cwd).toBe(dir)
-    expect(call?.init?.env).toEqual({ OPENCODE_CONFIG: `${dir}/opencode.json` })
-    expect(call?.init?.stdin).toBe('')
-    expect(call?.init?.timeoutMs).toBe(120_000)
-    expect(fake.files[`${dir}/opencode.json`]).toBe(POLICY)
-  }
-})
-
-test('a missing opencode is reported', async () => {
-  const fake = fakeEngine()
-  fake.exec = argv => {
-    if (argv[0] === 'cmux') throw new Error('spawn cmux ENOENT')
-    if (argv[0] === 'opencode') throw new Error('spawn opencode ENOENT')
-
-    return ran()
-  }
-  const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
-  expect(result.outcome).toBe('failed')
-  expect(result.isOpencodeMissing).toBe(true)
 })
 
 test('a run that cannot start fails instead of throwing', async () => {
@@ -286,7 +335,8 @@ test('a run that cannot start fails instead of throwing', async () => {
   }
   const result = await runDelegate(noMkdir.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
   expect(result.outcome).toBe('failed')
-  expect(noMkdir.runs.some(r => r.argv[0] === 'cmux' || r.argv[0] === 'opencode')).toBe(false)
+  expect(noMkdir.runs.some(r => r.argv[0] === 'cmux')).toBe(false)
+  expect(noMkdir.spawns).toEqual([])
 })
 
 test('run folders older than seven days are removed', async () => {
@@ -307,19 +357,6 @@ test('run folders older than seven days are removed', async () => {
   expect(empty.runs).toEqual([])
 })
 
-test('the policy is loaded standalone from the run folder, whatever the service ignores', async () => {
-  const fake = paneFake("/Users/o'neil smith")
-  const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
-  await settle()
-  const dir = dirOf(fake)
-  const quotedDir = `'${dir.replaceAll("'", `'\\''`)}`
-  const sh = innerOf(fake)
-  expect(sh).toContain(` && OPENCODE_CONFIG=${quotedDir}/opencode.json' opencode run --standalone -m `)
-  finish(fake, json('A'))
-  await fake.clock.advance(2000)
-  expect((await running).outcome).toBe('answered')
-})
-
 test('a model that starts with a dash is refused before anything runs', async () => {
   for (const model of ['--auto', '-x']) {
     const fake = paneFake()
@@ -327,51 +364,8 @@ test('a model that starts with a dash is refused before anything runs', async ()
     expect(result.outcome).toBe('failed')
     expect(result.why).toBe('bad model')
     expect(fake.runs).toEqual([])
+    expect(fake.spawns).toEqual([])
   }
-})
-
-test('a banner line before OK still finds the pane', async () => {
-  const fake = fakeEngine()
-  fake.exec = argv => (argv[1] === 'new-split' ? ran('cmux 1.2: note\nOK surface:9 workspace:1\n') : ran())
-  const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
-  await settle()
-  finish(fake, json('B'))
-  await fake.clock.advance(2000)
-  expect((await running).outcome).toBe('answered')
-  expect(fake.runs.some(r => r.argv[0] === 'opencode')).toBe(false)
-  expect(fake.runs.find(r => r.argv[1] === 'close-surface')?.argv).toEqual(['cmux', 'close-surface', '--surface', '9', '--force'])
-})
-
-test('a split that exits 0 without OK fails rather than running twice', async () => {
-  const fake = fakeEngine()
-  fake.exec = argv => (argv[1] === 'new-split' ? ran('something else\n') : ran())
-  const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
-  expect(result.outcome).toBe('failed')
-  expect(fake.runs.some(r => r.argv[0] === 'opencode')).toBe(false)
-})
-
-test('tampering with a run file during the run is caught and no reply comes back', async () => {
-  for (const name of ['persona.md', 'item.json', 'opencode.json']) {
-    const fake = paneFake()
-    const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
-    await settle()
-    const dir = dirOf(fake)
-    fake.files[`${dir}/${name}`] += ' '
-    finish(fake, json('B'))
-    await fake.clock.advance(2000)
-    const result = await running
-    expect(result.outcome).toBe('invalid')
-    expect(result.why).toBe('run files changed')
-    expect(result.reply).toBeUndefined()
-  }
-  // A run file that cannot be read back counts as changed.
-  const gone = paneFake()
-  const running = runDelegate(gone.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
-  await settle()
-  delete gone.files[`${dirOf(gone)}/item.json`]
-  finish(gone, json('B'))
-  await gone.clock.advance(2000)
-  expect((await running).why).toBe('run files changed')
 })
 
 // The words of a shell line made only of single-quoted values and bare words
@@ -403,24 +397,3 @@ function words(line: string): string[] {
 
   return out
 }
-
-test('the pane command is one sh -c line with every value single-quoted', async () => {
-  const fake = paneFake("/Users/o'neil smith")
-  const running = runDelegate(fake.engine, { item: { ...CHOICE, id: "a'b" }, persona: { ...PERSONA, model: "x'y" }, timeLimitSec: 300 })
-  await settle()
-  const dir = dirOf(fake)
-  const command = fake.runs.find(r => r.argv[1] === 'new-split')!.argv[6]!
-  expect(fake.files[`${dir}/run.sh`]).toBeUndefined()
-  const outer = words(command)
-  expect(outer).toHaveLength(3)
-  expect(outer.slice(0, 2)).toEqual(['sh', '-c'])
-  // Inside, the paths, model and instruction are each one word; the redirections are bare.
-  expect(words(outer[2]!)).toEqual([
-    'cd', dir, '&&', `OPENCODE_CONFIG=${dir}/opencode.json`, 'opencode', 'run', '--standalone', '-m', "x'y",
-    '--file', `${dir}/persona.md`, '--file', `${dir}/item.json`, INSTRUCTION,
-    '>', `${dir}/answer.txt`, `2>${dir}/error.txt;`, 'echo', '$?', '>', `${dir}/exit.txt`,
-  ])
-  finish(fake, json('A'))
-  await fake.clock.advance(2000)
-  await running
-})

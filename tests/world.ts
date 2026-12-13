@@ -1,4 +1,4 @@
-import type { ProcessRunResult } from 'claude-code'
+import type { ProcessRunResult, ProcessSpawnChunk, ProcessSpawnRequest, ProcessSpawnResult } from 'claude-code'
 import { mock } from 'claude-code/testing'
 
 // The test's `on`, as the harness types it (the type itself is not exported).
@@ -67,6 +67,11 @@ export function session(on: On, initial?: string, now?: number) {
       isStdoutTruncated: false,
       isStderrTruncated: false,
     }),
+    // What a spawned command does: a child that writes pieces and ends. Unset,
+    // `exec` answers it as one piece per stream, and a throw there is a child
+    // that cannot start (its message the reason).
+    // `signal` aborts when the caller stops the stream, as the engine kills its child.
+    spawn: undefined as undefined | ((request: ProcessSpawnRequest, signal: AbortSignal) => AsyncGenerator<ProcessSpawnChunk, ProcessSpawnResult>),
     clock: now === undefined ? mock.clock(on) : mock.clock(on, { now }),
   }
   on('command.register', () => ({ value: { command: 'attention' } }))
@@ -88,6 +93,22 @@ export function session(on: On, initial?: string, now?: number) {
     world.runs += 1
 
     return { value: world.exec([...e.argv], e.init) }
+  })
+  on('process.spawn', async function* (_, e, next) {
+    // A stand-in answers its result as { value }.
+    if (world.spawn !== undefined) return { value: yield* world.spawn({ ...e, argv: [...e.argv] }, next.signal) }
+    let ran: ProcessRunResult
+    try {
+      ran = world.exec([...e.argv], { cwd: e.cwd, env: e.env, stdin: e.input })
+    } catch (error) {
+      // A child that cannot start: the caller's first pull rejects with why.
+      return { deny: error instanceof Error ? error.message : String(error) }
+    }
+    // The engine refuses an empty piece.
+    if (ran.stdout !== '') yield { stream: 'stdout' as const, text: ran.stdout }
+    if (ran.stderr !== '') yield { stream: 'stderr' as const, text: ran.stderr }
+
+    return { value: { code: ran.exitCode, signal: null } }
   })
   on('fs.read', async (_, e) => {
     await world.gate
