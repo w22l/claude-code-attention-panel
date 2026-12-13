@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
+import { startKeyOf } from '../hooks/register'
 import { ATTENTION, PANE, START, list, saved, session } from './world'
 import type { Entry } from './world'
 
@@ -237,4 +238,45 @@ test('mobile draws no hotkeys or hint', async ($, on) => {
   expect(await hotkeyOf(ui, 'yes:a')).toBeUndefined()
   expect(await hintOf(ui)).toBeUndefined()
   await ui.unmount()
+})
+
+test('no hotkeys while the reply field is open', async ($, on) => {
+  session(on, list(A, CHOICE))
+  await $.session.start(START)
+
+  const ui = await $.ui.mount(KEYS)
+  await moveTo($, 'reply:a')
+  expect(await hotkeyOf(ui, 'yes:a')).toBe('y')
+  await ui.press({ key: 'reply:a' })
+  expect(await ui.find({ key: 'note:a' })).toBeDefined()
+  expect(await hotkeyOf(ui, 'yes:a')).toBeUndefined()
+  expect(await hotkeyOf(ui, 'no:a')).toBeUndefined()
+  expect(await hintOf(ui)).toBe('Tab next')
+
+  await moveTo($, 'pick:c:0')
+  expect(await hotkeyOf(ui, 'pick:c:0')).toBe('1')
+  await ui.press({ key: 'reply:c' })
+  expect(await hotkeyOf(ui, 'pick:c:0')).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the held item takes the same space as the others: border on it, padding on them', async ($, on) => {
+  session(on, list(A, B))
+  await $.session.start(START)
+
+  const ui = await $.ui.mount(KEYS)
+  await moveTo($, 'yes:a')
+  const boxes = (await ui.findAll({ type: 'Box' })).filter(box => box.props.borderStyle !== undefined || box.props.padding === 1)
+  expect(boxes.map(box => [box.props.borderStyle, box.props.padding])).toEqual([['round', undefined], [undefined, 1]])
+  await ui.unmount()
+})
+
+test('the ring starts on the first unanswered item', () => {
+  const answered = { id: 'a', kind: 'sign-off', title: 'A', response: 'accepted' } as never
+  const open = { id: 'b', kind: 'sign-off', title: 'B' } as never
+  const only = { id: 'z', kind: 'sign-off', title: 'Z', response: 'accepted' } as never
+  expect(startKeyOf([answered, open])).toBe('yes:b')
+  expect(startKeyOf([answered])).toBe('change:a')
+  expect(startKeyOf([])).toBeUndefined()
+  expect(startKeyOf([only, answered])).toBe('change:z')
 })

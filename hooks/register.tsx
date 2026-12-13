@@ -427,6 +427,15 @@ const firstKeyOf = (item: ActionItem): string => {
   return `reply:${item.id}`
 }
 
+// Where the ring starts: the first control of the first open item that has not been
+// answered, or of the first open item when all are answered; none for an empty list.
+export const startKeyOf = (items: ActionItem[]): string | undefined => {
+  const open = ORDER.flatMap(group => items.filter(item => isOpen(item) && groupOf(item) === group))
+  const first = open.find(item => !item.response) ?? open[0]
+
+  return first ? firstKeyOf(first) : undefined
+}
+
 // A line of an item, cut into words and commands, so a command can be drawn
 // in a colour of its own. A command is what stands between backticks, or a
 // shell line written as "! …", which runs to the end of the line.
@@ -791,10 +800,10 @@ export const register: Register = (on, options) => {
     // and the ring starts on the first open item.
     await $.ui.open({ id: PANE, title: TITLE, focus: true })
     const state = await read($, board)
-    const first = ORDER.flatMap(group => state.items.filter(item => isOpen(item) && groupOf(item) === group))[0]
+    const start = startKeyOf(state.items)
     // Not awaited: the engine waits for the pane's next drawing before it moves the ring, and
     // the command's answer need not. A ring that cannot move leaves the pane open all the same.
-    if (first) void $.ui.focus({ requestId: PANE, key: firstKeyOf(first) }).catch(() => undefined)
+    if (start) void $.ui.focus({ requestId: PANE, key: start }).catch(() => undefined)
     const flagged = state.isUncaptured ? ' Claude asked you for something that is not listed.' : ''
     if (state.error === 'invalid') {
       return { text: `Attention pane opened, but the list is not a valid JSON array: ${state.source}${flagged}` }
@@ -846,7 +855,8 @@ export const register: Register = (on, options) => {
     // The item that holds the ring, while the pane has the keyboard and the item can still be answered.
     const held = hasKeyboard ? shown.find(item => item.id === ring && isFirst(item) && !item.response) : undefined
     // A hotkey only on the held item's controls, so a key can never answer another item.
-    const keyed = (item: ActionItem, hotkey: string) => (held === item ? { hotkey } : {})
+    // None while that item's reply field is open: typing in it must not press a button.
+    const keyed = (item: ActionItem, hotkey: string) => (held === item && !begun[item.id]?.isReplying ? { hotkey } : {})
 
     // The buttons an unanswered item gets. An item that carries a
     // recommendation keeps the keys it had before there were other answers.
@@ -954,7 +964,7 @@ export const register: Register = (on, options) => {
     // The keys the held item has, and no others.
     const hint = (item: ActionItem | undefined): string => {
       const keys = ['Tab next']
-      if (item) {
+      if (item && !begun[item.id]?.isReplying) {
         const format = formatOf(item)
         if (format.type === 'confirm') keys.push(format.negative ? 'y/n answer' : 'y answer')
         if (format.type === 'choice' || format.type === 'multi') keys.push(`1–${format.options.length} pick`)
@@ -1041,7 +1051,7 @@ export const register: Register = (on, options) => {
                 {LABEL[group]} ({items.length})
               </Text>
               {items.map(item => (
-                <Box flexDirection="row" {...(held === item ? { borderStyle: 'round', borderColor: 'claude' as const } : {})}>
+                <Box flexDirection="row" {...(held === item ? { borderStyle: 'round', borderColor: 'claude' as const } : { padding: 1 })}>
                   <Box width={gutter} flexShrink={0}>
                     <Text color={TINT[group]}>{numberOf.get(item)}.</Text>
                   </Box>
