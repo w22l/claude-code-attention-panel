@@ -361,7 +361,7 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
   // Answered or closed while it waited: nothing to run, the owner has it.
   const now = (await deps.items()).find(item => item.id === job.id)
   if (!now || now.done || now.response) return
-  // Reworded in a way the gate does not see (kind, recommended options): the owner takes it.
+  // Reworded in a way the fingerprint does not see (recommended options): the owner takes it.
   if (deps.shownOf(now) !== job.seen) {
     await keep($, root, job, 'kept for you: delegate invalid')
     await note($, root, { id: job.id, title: job.item.title, route: 'delegate', outcome: 'invalid', why: 'question changed' })

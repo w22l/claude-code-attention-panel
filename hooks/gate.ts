@@ -63,9 +63,10 @@ const clean = (text: string): string => text.normalize('NFKC').replace(/\p{Cf}/g
 // The same, with identifiers split into words: DB_PASSWORD and dbPassword become two words.
 const words = (text: string): string => clean(text).replace(/_/g, ' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2')
 
-// Changes when the question changes; `id` and `since` are not part of it.
+// Changes when the question changes, or its kind (which the gate reads for a
+// sign-off, and which decides whether the owner must act); `id` and `since` are not part of it.
 export function fingerprint(item: ActionItem): string {
-  return JSON.stringify([item.title, item.detail, item.recommendation, item.answer?.type, item.answer?.options, item.path])
+  return JSON.stringify([item.kind, item.title, item.detail, item.recommendation, item.answer?.type, item.answer?.options, item.path])
 }
 
 // Resolves `.` and `..`; undefined for a home path or a relative path that escapes.

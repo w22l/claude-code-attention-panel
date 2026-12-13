@@ -176,6 +176,13 @@ test('the fingerprint changes when the question changes', () => {
   expect(fingerprint({ ...base, id: 'other' })).toBe(f)
 })
 
+// Gemini G8: the kind decides what the gate does with an item (a sign-off is a permission request, a review is closed by the owner).
+test('the fingerprint changes when the kind changes', () => {
+  const base = item({ answer: { type: 'confirm' } })
+  expect(fingerprint({ ...base, kind: 'sign-off' })).not.toBe(fingerprint({ ...base, kind: 'decision' }))
+  expect(fingerprint({ ...base, kind: 'review' })).not.toBe(fingerprint({ ...base, kind: 'decision' }))
+})
+
 // Fix round 1.
 const hit = (title: string, path?: string) => ruleHits(item({ title, path }), ROOT)
 
