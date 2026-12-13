@@ -237,6 +237,18 @@ function ruleFor(item: ActionItem, rules: StandingRule[]): StandingRule | undefi
   )
 }
 
+// The rule that may answer the item now, with the settings read fresh: the
+// classifier may have taken a while, and the owner may have turned delegation
+// off, tightened it, taken the item or deleted the rule meanwhile. The same
+// checks as a delegate's run; undefined when the item goes to the queue instead.
+async function ruleNow($: EngineInterface, root: string, item: ActionItem, judgedUnder: Settings): Promise<{ rule: StandingRule; settings: Settings } | undefined> {
+  const settings = await loadSettings($, root)
+  if (stopOf(settings, { id: item.id, mode: judgedUnder.mode, extraReserved: judgedUnder.extraReserved }) !== undefined) return undefined
+  const rule = ruleFor(item, settings.standingRules)
+
+  return rule && { rule, settings }
+}
+
 async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
   if (!isReady) await init($, deps)
   if (!isReady) return
@@ -287,13 +299,13 @@ async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
       return true
     })
     // A standing rule answers only what the gate would have sent to the delegate, and only while it has budget.
-    const rule = verdict.route === 'delegate' && !pausedBy ? ruleFor(item, settings.standingRules) : undefined
+    const now = verdict.route === 'delegate' && !pausedBy && ruleFor(item, settings.standingRules) ? await ruleNow($, root, item, settings) : undefined
     // The answer is refused when the reply does not fit the item as it is now; then the delegate has it.
-    if (rule && (await deps.answer(item.id, deps.shownOf(item), rule.reply, { kind: 'rule' }).catch(() => false))) {
+    if (now && (await deps.answer(item.id, deps.shownOf(item), now.rule.reply, { kind: 'rule' }).catch(() => false))) {
       delete reasons[item.id]
       count += 1
-      if (count >= settings.budget) pausedBy = 'budget'
-      await note($, root, { id: item.id, title: item.title, route: 'rule', answer: rule.reply })
+      if (count >= now.settings.budget) pausedBy = 'budget'
+      await note($, root, { id: item.id, title: item.title, route: 'rule', answer: now.rule.reply })
       continue
     }
     await note($, root, { id: item.id, title: item.title, route: verdict.route, reason: verdict.reason, hits: verdict.hits, ...(verdict.label ? { label: verdict.label } : {}) })
@@ -329,7 +341,7 @@ async function keep($: EngineInterface, root: string, job: Job, reason: string):
 const isSameSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every(c => b.includes(c))
 
 // Why a job may not go on now, from settings read fresh: undefined when it may.
-function stopOf(settings: Settings, job: Job): string | undefined {
+function stopOf(settings: Settings, job: Pick<Job, 'id' | 'mode' | 'extraReserved'>): string | undefined {
   if (settings.mode === 'off') return 'kept for you: delegation off'
   // Judged under other settings (a category allowed in full and the mode now partial, or a category reserved since).
   if (settings.mode !== job.mode || !isSameSet(settings.extraReserved, job.extraReserved) || settings.ownerOnly.includes(job.id)) {

@@ -163,3 +163,50 @@ test('no Always button on a delegated answer or while delegation is off', async 
   expect(await ui.find({ key: 'always:pick-db' })).toBeUndefined()
   await ui.unmount()
 })
+
+// Gemini G2: the settings change while the classifier is asked.
+const whileClassifying = (world: World, change: (s: Settings) => Entry) => {
+  let isChanged = false
+  Object.defineProperty(world, 'label', {
+    configurable: true,
+    get() {
+      if (!isChanged) {
+        isChanged = true
+        world.store[`settings:${ROOT}`] = change(settingsOf(world))
+      }
+
+      return 'routine'
+    },
+  })
+}
+
+const CHANGES: Array<[string, (s: Settings) => Entry]> = [
+  ['turned off', s => ({ ...s, mode: 'off' })],
+  ['switched to another mode', s => ({ ...s, mode: 'full' })],
+  ['reserved one category more', s => ({ ...s, extraReserved: ['publish'] })],
+  ['took the item', s => ({ ...s, ownerOnly: ['pick-db'] })],
+]
+for (const [what, change] of CHANGES) {
+  test(`G2: a rule does not answer once the owner ${what} while the item was judged`, async ($, on) => {
+    const { world } = delegating(on)
+    whileClassifying(world, change)
+    await $.session.start(START)
+    await add($, world, DB)
+    await world.clock.advance(5000)
+
+    expect(saved(world)[0]?.answeredBy).not.toBe('rule')
+    expect(saved(world)[0]?.response).toBeUndefined()
+    expect(world.prompts).toEqual([])
+  })
+}
+
+test('G2: a rule deleted while the item is judged does not answer it', async ($, on) => {
+  const { world } = delegating(on)
+  whileClassifying(world, s => ({ ...s, standingRules: [] }))
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+
+  expect(saved(world)[0]?.answeredBy).toBe('delegate:generalist')
+  expect(saved(world)[0]?.selected).toEqual(['Postgres'])
+})
