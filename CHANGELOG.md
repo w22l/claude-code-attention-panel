@@ -9,7 +9,7 @@ Answer from the keyboard.
 - Keys act only on that item: `y` / `n` for yes and no, `1`-`8` for options in order (pick, or tick on a several-at-once item), `s` to send ticks, `r` for Reply…. Enter presses the focused button or sends a field; Tab moves through the controls; Shift+Tab goes back where your terminal supports it.
 - The hint line shows only the keys that item has right now. There are no shortcuts while a reply field is open, and none on mobile.
 - One limit: moving the keyboard to the first item on `/attention`, into the reply field after `r` and back on Cancel, and off a removed control could not be checked by the tests. Check them in a live session.
-- 74 tests in all, all passing.
+- 75 tests in all, all passing.
 
 ## 0.5.0
 
