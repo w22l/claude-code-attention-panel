@@ -729,3 +729,26 @@ test('G1: an item the owner answered after its run was lost is not routed again 
   expect(saved(world)[0]?.response).toBeUndefined()
   await ui.unmount()
 })
+
+test('G1: a job a session cannot run because another took the lock stays routable', async ($, on) => {
+  const { world, finish } = delegating($, on, { isPane: true })
+  await $.session.start(START)
+  await add($, world, DB)
+  await add($, world, { ...DB, id: 'pick-queue', title: 'Which queue library for the jobs?' })
+  await world.clock.advance(5000)
+  expect((await view($)).running).toBe('pick-db')
+
+  // Another session takes the lock while pick-queue waits.
+  world.store[`lock:${ROOT}`] = { session: 's2', at: world.clock.now() }
+  await world.clock.advance(5000)
+  finish(0, json('Postgres'))
+  await world.clock.advance(2000)
+  expect((await view($)).reasons['pick-queue']).toBe('kept for you: delegation runs in another session')
+  expect((world.store[`verdicts:${ROOT}`] as Record<string, { isPending?: boolean }>)['pick-queue']?.isPending).toBe(true)
+
+  // That session goes away: this one takes the lock back and routes the item.
+  await world.clock.advance(35000)
+  finish(1, json('Redis'))
+  await world.clock.advance(2000)
+  expect(saved(world)[1]?.selected).toEqual(['Redis'])
+})

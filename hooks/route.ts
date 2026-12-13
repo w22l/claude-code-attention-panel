@@ -92,6 +92,7 @@ let reasons: Record<string, string> = {}
 // Why the delegate escalated an item, shown under its reason while that reason stands.
 let escalations: Record<string, string> = {}
 const ESCALATED = 'kept for you: delegate escalated'
+const ELSEWHERE = 'kept for you: delegation runs in another session'
 let shown: Settings = DEFAULTS
 // The mode the status line was last told about, and who tells it.
 let told: Settings['mode'] = DEFAULTS.mode
@@ -378,7 +379,7 @@ function stopOf(settings: Settings, job: Pick<Job, 'id' | 'mode' | 'extraReserve
     return 'kept for you: delegation settings changed'
   }
   if (pausedBy) return 'kept for you: delegation paused'
-  if (isElsewhere) return 'kept for you: delegation runs in another session'
+  if (isElsewhere) return ELSEWHERE
 
   return undefined
 }
@@ -397,6 +398,13 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
   const settings = await loadSettings($, root)
   shown = settings
   const stop = stopOf(settings, job)
+  if (stop === ELSEWHERE) {
+    // Shown here, but the stored verdict stays pending: the session that holds the lock routes the item.
+    reasons[job.id] = stop
+    await note($, root, { id: job.id, title: job.item.title, route: 'owner', reason: stop })
+
+    return
+  }
   if (stop) {
     await keep($, root, job, stop)
     await note($, root, { id: job.id, title: job.item.title, route: 'owner', reason: stop })
@@ -432,7 +440,7 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
     // The budget too is the owner's as it is now, not as it was when the run began.
     const fresh = await loadSettings($, root)
     const after = stopOf(fresh, job)
-    if (after !== undefined && after !== 'kept for you: delegation runs in another session') {
+    if (after !== undefined && after !== ELSEWHERE) {
       await keep($, root, job, after)
       await note($, root, { ...base, outcome: 'invalid', why: after, reasoning })
 
