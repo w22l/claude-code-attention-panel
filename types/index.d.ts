@@ -60,6 +60,6 @@ export type Drafts = Record<string, Draft>
 
 declare module 'claude-code' {
   interface PluginState {
-    'attention-panel': { board: Shaped<Board>; drafts: Shaped<Drafts> }
+    'attention-panel': { board: Shaped<Board>; drafts: Shaped<Drafts>; focused: Shaped<string | null> }
   }
 }

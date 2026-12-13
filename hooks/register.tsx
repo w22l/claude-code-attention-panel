@@ -72,6 +72,23 @@ const board = atom({ plugin: 'attention-panel', key: 'board' } as const, { items
 // What the person has begun and not sent, by item id.
 const drafts = atom({ plugin: 'attention-panel', key: 'drafts' } as const, {} as Drafts, { shape: 'drafts-1' })
 
+// The item that holds the pane's focus ring, by id; null while none does.
+const focused = atom({ plugin: 'attention-panel', key: 'focused' } as const, null as string | null, { shape: 'focused-1' })
+
+// The keys an item's controls are drawn under: `<prefix>:<id>`, and for an
+// option `pick:<id>:<n>`.
+const PREFIXES = ['yes', 'no', 'accept', 'reject', 'submit', 'reply', 'text', 'note', 'cancel', 'change']
+
+// The item a control belongs to. An id may hold a colon (a list written by
+// hand), so a key is never split: each item's own keys are compared with it,
+// and the first item with a match owns it.
+const ownerOf = (key: string, items: ActionItem[]): string | null =>
+  items.find(
+    item =>
+      PREFIXES.some(prefix => key === `${prefix}:${item.id}`) ||
+      (key.startsWith(`pick:${item.id}:`) && /^\d+$/.test(key.slice(`pick:${item.id}:`.length))),
+  )?.id ?? null
+
 const groupOf = (item: ActionItem): Group => (KINDS.includes(item.kind) ? item.kind : 'other')
 const isOpen = (item: ActionItem): boolean => !item.done
 const today = (): string => new Date().toISOString().slice(0, 10)
@@ -264,6 +281,8 @@ async function refresh($: EngineInterface, file: string): Promise<void> {
     if (Object.keys(begun).some(id => !waiting.has(id))) {
       await update($, drafts, all => Object.fromEntries(Object.entries(all).filter(([id]) => waiting.has(id))))
     }
+    // The ring does not stay on an item that is gone, done or answered.
+    if ((await read($, focused)) !== null) await update($, focused, id => (id !== null && waiting.has(id) ? id : null))
   }
   // Remembered only now: a read whose result did not reach the pane is made again.
   last = { source, text }
@@ -395,6 +414,18 @@ const toggle = ($: EngineInterface, id: string, format: Format, label: string): 
 
 const setDraft = ($: EngineInterface, id: string, draft: Draft): Promise<unknown> =>
   update($, drafts, all => ({ ...all, [id]: { ...all[id], ...draft } }))
+
+// The key of the first control an item draws, where the ring starts on it: its
+// first option, its field, its first button, and on an answered item Change.
+const firstKeyOf = (item: ActionItem): string => {
+  if (item.response) return `change:${item.id}`
+  const format = formatOf(item)
+  if (format.type === 'choice' || format.type === 'multi') return `pick:${item.id}:0`
+  if (format.type === 'text') return `text:${item.id}`
+  if (format.type === 'confirm') return `${item.recommendation ? 'accept' : 'yes'}:${item.id}`
+
+  return `reply:${item.id}`
+}
 
 // A line of an item, cut into words and commands, so a command can be drawn
 // in a colour of its own. A command is what stands between backticks, or a
@@ -742,10 +773,28 @@ export const register: Register = (on, options) => {
     return done
   })
 
+  // Where the ring goes is recorded, never decided: the move always goes on.
+  on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    try {
+      const owner = e.element === undefined ? null : ownerOf(e.element, (await read($, board)).items)
+      if ((await read($, focused)) !== owner) await update($, focused, () => owner)
+    } catch {
+      // The record is a convenience; a failure must not hold the ring.
+    }
+
+    return next(e)
+  })
+
   on('command.run', { command: 'attention' }, async $ => {
     await refresh($, file)
-    await $.ui.open({ id: PANE, title: TITLE })
+    // The pane takes the keyboard (a request: the surface grants it when the prompt is idle),
+    // and the ring starts on the first open item.
+    await $.ui.open({ id: PANE, title: TITLE, focus: true })
     const state = await read($, board)
+    const first = ORDER.flatMap(group => state.items.filter(item => isOpen(item) && groupOf(item) === group))[0]
+    // Not awaited: the engine waits for the pane's next drawing before it moves the ring, and
+    // the command's answer need not. A ring that cannot move leaves the pane open all the same.
+    if (first) void $.ui.focus({ requestId: PANE, key: firstKeyOf(first) }).catch(() => undefined)
     const flagged = state.isUncaptured ? ' Claude asked you for something that is not listed.' : ''
     if (state.error === 'invalid') {
       return { text: `Attention pane opened, but the list is not a valid JSON array: ${state.source}${flagged}` }
@@ -772,6 +821,9 @@ export const register: Register = (on, options) => {
     const begun = await read($, drafts)
     const shown = ORDER.flatMap(group => state.items.filter(item => isOpen(item) && groupOf(item) === group))
     const done = state.items.filter(item => item.done).length
+    // The pane has the keyboard only where there is one to have: never on the mobile app.
+    const hasKeyboard = e.surface !== 'mobile' && e.props.isFocused
+    const ring = await read($, focused)
     // One number per open item, counted down the pane, so "item 3" names one thing.
     const numberOf = new Map(shown.map((item, index) => [item, index + 1]))
     // The number sits in a column of its own: wrapped lines of the title, detail
@@ -791,6 +843,10 @@ export const register: Register = (on, options) => {
     }
     // Of items sharing an id only the first is drawn with buttons: a press names an id.
     const isFirst = (item: ActionItem): boolean => state.items.find(one => one.id === item.id) === item
+    // The item that holds the ring, while the pane has the keyboard and the item can still be answered.
+    const held = hasKeyboard ? shown.find(item => item.id === ring && isFirst(item) && !item.response) : undefined
+    // A hotkey only on the held item's controls, so a key can never answer another item.
+    const keyed = (item: ActionItem, hotkey: string) => (held === item ? { hotkey } : {})
 
     // The buttons an unanswered item gets. An item that carries a
     // recommendation keeps the keys it had before there were other answers.
@@ -821,6 +877,7 @@ export const register: Register = (on, options) => {
                     key={`pick:${item.id}:${index}`}
                     label={isRecommended ? `${label} (recommended)` : label}
                     {...(isRecommended ? { variant: 'primary' as const } : {})}
+                    {...keyed(item, String(index + 1))}
                     onPress={give({ selected: [label] })}
                   />
                 )
@@ -834,6 +891,7 @@ export const register: Register = (on, options) => {
                   key={`pick:${item.id}:${index}`}
                   label={`${picked.includes(label) ? '[x]' : '[ ]'} ${label}`}
                   plain
+                  {...keyed(item, String(index + 1))}
                   onPress={() => {
                     void toggle($, item.id, format, label)
                   }}
@@ -842,15 +900,18 @@ export const register: Register = (on, options) => {
             </Box>
           )}
           <Box flexDirection="row" gap={1}>
-            {format.type === 'confirm' && <Button key={`${yes}:${item.id}`} label={format.positive} onPress={give({ response: 'accepted' })} />}
+            {format.type === 'confirm' && (
+              <Button key={`${yes}:${item.id}`} label={format.positive} {...keyed(item, 'y')} onPress={give({ response: 'accepted' })} />
+            )}
             {format.type === 'confirm' && format.negative && (
-              <Button key={`${no}:${item.id}`} label={format.negative} onPress={give({ response: 'rejected' })} />
+              <Button key={`${no}:${item.id}`} label={format.negative} {...keyed(item, 'n')} onPress={give({ response: 'rejected' })} />
             )}
             {format.type === 'multi' && picked.length > 0 && (
               <Button
                 key={`submit:${item.id}`}
                 label={`Submit ${picked.length} selected`}
                 variant="primary"
+                {...keyed(item, 's')}
                 onPress={give({ selected: picked })}
               />
             )}
@@ -860,6 +921,7 @@ export const register: Register = (on, options) => {
                 key={`reply:${item.id}`}
                 label="Reply…"
                 dimColor
+                {...keyed(item, 'r')}
                 onPress={() => {
                   void setDraft($, item.id, { isReplying: true })
                 }}
@@ -888,6 +950,19 @@ export const register: Register = (on, options) => {
           )}
         </Box>
       )
+    }
+    // The keys the held item has, and no others.
+    const hint = (item: ActionItem | undefined): string => {
+      const keys = ['Tab next']
+      if (item) {
+        const format = formatOf(item)
+        if (format.type === 'confirm') keys.push(format.negative ? 'y/n answer' : 'y answer')
+        if (format.type === 'choice' || format.type === 'multi') keys.push(`1–${format.options.length} pick`)
+        if (format.type === 'multi' && pickedOf(format, begun[item.id]).length > 0) keys.push('s send')
+        if (Input && format.type !== 'text' && !begun[item.id]?.isReplying) keys.push('r reply')
+      }
+
+      return keys.join(' · ')
     }
     // The line an answered item shows until Claude resolves it.
     const answered = (item: ActionItem) => {
@@ -966,14 +1041,14 @@ export const register: Register = (on, options) => {
                 {LABEL[group]} ({items.length})
               </Text>
               {items.map(item => (
-                <Box flexDirection="row">
+                <Box flexDirection="row" {...(held === item ? { borderStyle: 'round', borderColor: 'claude' as const } : {})}>
                   <Box width={gutter} flexShrink={0}>
                     <Text color={TINT[group]}>{numberOf.get(item)}.</Text>
                   </Box>
                   <Box flexDirection="column" flexGrow={1} flexShrink={1}>
                     <Box flexDirection="row" columnGap={1}>
                       <Box flexShrink={1}>
-                        {line(item.title, {})}
+                        {line(held === item ? `▶ ${item.title}` : item.title, {})}
                       </Box>
                       {ageOf(item.since, now) !== undefined && (
                         <Box flexShrink={0}>
@@ -1000,6 +1075,7 @@ export const register: Register = (on, options) => {
           </Text>
         )}
         {done > 0 && <Text dimColor>{done} done</Text>}
+        {hasKeyboard && <Text dimColor>{hint(held)}</Text>}
       </Box>
     )
   })

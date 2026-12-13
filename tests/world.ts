@@ -41,6 +41,9 @@ export function session(on: On, initial?: string, now?: number) {
     text: initial,
     writes: [] as string[],
     prompts: [] as string[],
+    opens: [] as Array<Record<string, unknown>>,
+    // The moves of the pane's focus ring that reached the bottom.
+    focuses: [] as Array<{ element?: string; requestId: string }>,
     toasts: [] as string[],
     statuses: [] as Array<string | undefined>,
     // How often git was run, and switches that make the file fail.
@@ -53,7 +56,18 @@ export function session(on: On, initial?: string, now?: number) {
   }
   on('command.register', () => ({ value: { command: 'attention' } }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__attention-panel__${e.name}` } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.open', (_, e) => {
+    world.opens.push({ ...e })
+
+    return { value: { isPlaced: true } }
+  })
+  // The bottom answers a move of the ring as the engine does and keeps the event. A plugin's own
+  // `$.ui.focus` does not reach it in the kit (nor `$.ui.scroll`), so only the person's moves are seen.
+  on('ui.focus', { plugin: '*' }, (_, e) => {
+    world.focuses.push(e as never)
+
+    return {}
+  })
   on('ui.toast', (_, e) => {
     world.toasts.push(e.text)
 
