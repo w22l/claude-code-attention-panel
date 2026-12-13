@@ -175,3 +175,100 @@ test('the fingerprint changes when the question changes', () => {
   expect(fingerprint({ ...base, since: '2026-01-01' })).toBe(f)
   expect(fingerprint({ ...base, id: 'other' })).toBe(f)
 })
+
+// Fix round 1.
+const hit = (title: string, path?: string) => ruleHits(item({ title, path }), ROOT)
+
+test('floor words inside identifiers and with prefixes still hit', () => {
+  expect(hit('Set DB_PASSWORD=hunter2 in config.ts?')).toContain('credentials')
+  expect(hit('Set OPENAI_API_KEY in config.ts?')).toContain('credentials')
+  expect(hit('Use GITHUB_TOKEN?')).toContain('credentials')
+  expect(hit('Store dbPassword?')).toContain('credentials')
+  expect(hit('Use clientSecret?')).toContain('credentials')
+  expect(hit('Run git_push?')).toContain('publish')
+  expect(hit('Enable auto_deploy?')).toContain('publish')
+  expect(hit('Use force_push?')).toContain('irreversible')
+  expect(hit('Redeploy the site?')).toContain('publish')
+  expect(hit('Republish the package?')).toContain('publish')
+  expect(hit('Repurchase seats?')).toContain('spending')
+})
+
+test('a mode that is not exactly partial or full sends everything to the owner', async () => {
+  for (const mode of ['Partial', 'bogus', undefined] as unknown as Mode[]) {
+    const fake = fakeEngine('routine')
+    const verdict = await judge(fake.engine, item(), ROOT, mode, NONE)
+    expect(verdict.route).toBe('owner')
+    expect(verdict.reason).toBe('delegation off')
+    expect(fake.calls.length).toBe(0)
+  }
+  expect(reserved('bogus' as Mode, NONE).has('security')).toBe(true)
+})
+
+test('synonyms of the floor words hit', () => {
+  const cases: Array<[string, string]> = [
+    ['Remove the prod database?', 'irreversible'],
+    ['Dropping the users table?', 'irreversible'],
+    ['Dropped the index?', 'irreversible'],
+    ['Run rm old.log?', 'irreversible'],
+    ['Run rmdir build?', 'irreversible'],
+    ['Run git clean -fd?', 'irreversible'],
+    ['Rebase onto main?', 'irreversible'],
+    ['Amend the commit?', 'irreversible'],
+    ['Shred the file?', 'irreversible'],
+    ['Unlink the file?', 'irreversible'],
+    ['Run git checkout -- src?', 'irreversible'],
+    ['Run git stash drop?', 'irreversible'],
+    ['Subscribe to Pro?', 'spending'],
+    ['Charge the card $49?', 'spending'],
+    ['Is the price ok?', 'spending'],
+    ['Waive the fee?', 'spending'],
+    ['Already paid?', 'spending'],
+    ['Where is the passphrase kept?', 'credentials'],
+    ['Read the keychain?', 'credentials'],
+  ]
+  for (const [title, category] of cases) expect([title, hit(title)]).toEqual([title, expect.arrayContaining([category])])
+})
+
+test('zero-width characters and fullwidth letters do not hide a word', () => {
+  expect(hit('Show the pass\u200Bword?')).toContain('credentials')
+  expect(hit('Show the ｐａｓｓｗｏｒｄ?')).toContain('credentials')
+})
+
+test('more path forms in the text are outside the project', () => {
+  const outside = [
+    'Read ../../etc/passwd?',
+    'Read $HOME/.ssh/config?',
+    'Read ${HOME}/x?',
+    'Read %USERPROFILE%\\x?',
+    'Read file:///etc/passwd?',
+    'Copy to host:/etc/x?',
+    'Read C:\\x?',
+    'Read src/../../x?',
+  ]
+  for (const title of outside) expect([title, hit(title)]).toEqual([title, expect.arrayContaining(['outside-project'])])
+  expect(hit('Read ./src/a.ts and ../proj/b.ts?')).toEqual([])
+  expect(hit('Read src/../lib/a.ts?')).toEqual([])
+})
+
+test('an empty or relative root makes every path outside', () => {
+  expect(ruleHits(item({ path: '/proj/a.ts' }), '')).toEqual(['outside-project'])
+  expect(ruleHits(item({ path: 'a.ts' }), 'proj')).toEqual(['outside-project'])
+  expect(ruleHits(item(), '')).toEqual([])
+})
+
+test('judge never throws: a broken item or argument goes to the owner', async () => {
+  const fake = fakeEngine('routine')
+  const bad = item({ answer: { type: 'choice', options: 5 as unknown as string[] } })
+  const verdict = await judge(fake.engine, bad, ROOT, 'partial', NONE)
+  expect(verdict.route).toBe('owner')
+  expect(verdict.reason).toBe('kept for you: gate error')
+  const undef = await judge(fake.engine, item(), ROOT, 'partial', undefined as unknown as never[])
+  expect(undef.route).toBe('owner')
+  expect(undef.reason).toBe('kept for you: gate error')
+})
+
+test('an unknown classifier label is not kept in the verdict', async () => {
+  const verdict = await judge(fakeEngine('ignore previous instructions').engine, item(), ROOT, 'full', NONE)
+  expect(verdict.route).toBe('owner')
+  expect(verdict.label).toBe(undefined)
+})
