@@ -235,3 +235,44 @@ test('mobile shows the marks but draws no Input', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: /in the chat/ })).toBeDefined()
   await ui.unmount()
 })
+
+test('overturn keeps the item for the owner before it reopens it', async ($, on) => {
+  const world = await answered($, on)
+  // What the list said when the owner-only id was written.
+  const seen: unknown[] = []
+  world.store = new Proxy(world.store, {
+    set(target, key, value) {
+      if (key === `settings:${ROOT}`) seen.push(saved(world)[0]?.answeredBy)
+      target[key as string] = value
+
+      return true
+    },
+  })
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'overturn:pick-db' })
+
+  expect(seen).toEqual(['delegate:generalist'])
+  expect(settingsOf(world).ownerOnly).toEqual(['pick-db'])
+  expect(saved(world)[0]?.answeredBy).toBeUndefined()
+  await ui.unmount()
+})
+
+test('overturn still reopens the item when it cannot be kept for the owner, and says so', async ($, on) => {
+  const world = await answered($, on)
+  world.store = new Proxy(world.store, {
+    set(target, key, value) {
+      if (key === `settings:${ROOT}`) throw new Error('store unavailable')
+      target[key as string] = value
+
+      return true
+    },
+  })
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'overturn:pick-db' })
+
+  expect(world.toasts.at(-1)).toBe('Could not keep this item for you; delegation may answer it again.')
+  expect(saved(world)[0]?.response).toBeUndefined()
+  expect(saved(world)[0]?.answeredBy).toBeUndefined()
+  expect(world.prompts.at(-1)).toContain('overturned')
+  await ui.unmount()
+})

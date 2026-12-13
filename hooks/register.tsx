@@ -595,10 +595,21 @@ async function reopen($: EngineInterface, file: string, id: string): Promise<voi
   }
 }
 
-// A press on Overturn: the delegate's (or rule's) answer comes off, the item is
-// the owner's for good, and Claude is told to wait. The prompt is fixed words,
-// the item's id when it is a plain token, and the file: never the item's text.
+// A press on Overturn: the item is made the owner's for good first, so no routing
+// pass between the two writes can hand it to the delegate again; then the
+// delegate's (or rule's) answer comes off, and Claude is told to wait. A store
+// that fails leaves the answer to come off all the same, and says so. The prompt
+// is fixed words, the item's id when it is a plain token, and the file: never the
+// item's text. Called in turn with the list's writers; the settings' turn never
+// waits on the list's, so the two cannot wait on each other.
 async function overturn($: EngineInterface, file: string, id: string): Promise<void> {
+  const root = await projectRoot($).catch(() => undefined)
+  const isKept =
+    root !== undefined &&
+    (await editSettings($, root, s => (s.ownerOnly.includes(id) ? undefined : { ...s, ownerOnly: [...s.ownerOnly, id] })).then(
+      () => true,
+      () => false,
+    ))
   const changed = await change($, file, entries => {
     const item = entryOf(entries, id)
     if (!item || item.done) return GONE
@@ -614,12 +625,9 @@ async function overturn($: EngineInterface, file: string, id: string): Promise<v
 
     return
   }
-  // The answer is off the item; a store that fails now must not undo that or hide it from Claude.
-  const root = await projectRoot($).catch(() => undefined)
-  if (root !== undefined) {
-    await editSettings($, root, s => (s.ownerOnly.includes(id) ? undefined : { ...s, ownerOnly: [...s.ownerOnly, id] })).catch(() => undefined)
-    await markOverturned($, root, id).catch(() => undefined)
-  }
+  if (!isKept) await $.ui.toast('Could not keep this item for you; delegation may answer it again.')
+  // The answer is off the item; a log that fails must not undo that or hide it from Claude.
+  if (root !== undefined) await markOverturned($, root, id).catch(() => undefined)
   const name = SAFE_ID.test(id) ? `"${id}"` : 'one item'
   void $.prompt.submit({
     text: `In the attention panel I overturned the delegate's answer to action item ${name}. Read the item in ${file}; wait for my answer before acting on it again.`,
