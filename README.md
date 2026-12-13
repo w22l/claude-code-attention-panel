@@ -368,7 +368,7 @@ The floor is always yours, in every mode: credentials and secrets, irreversible 
 For each new open item the mod reads the item's own words (title, detail, recommendation, options and path), not the `kind` Claude gave it. A `sign-off` counts as a permission request.
 
 1. Rules first. A word list for each category. A hit on a category reserved in the current mode sends the item to you, and the classifier is never asked, so text written to talk it round changes nothing.
-2. Then a classifier, a small Claude model that labels the item. Only a clean `routine` goes on. Any other label, `unsure`, or an error sends the item to you.
+2. Then a classifier, a small Claude model that labels the item. A clean `routine` goes on. In `full` mode a `security` or `permission` label goes on too, unless you reserved that category in setup; in `partial` mode both stay with you. Any other label, `unsure`, or an error sends the item to you.
 
 Any doubt goes to you. The lists are broad on purpose: a false hit costs you one question.
 
