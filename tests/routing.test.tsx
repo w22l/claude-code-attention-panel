@@ -1,7 +1,8 @@
 import type { ProcessRunResult } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
-import type { DelegationView, LogEntry, Settings } from '../types'
+import type { ActionItem, DelegationView, LogEntry, Settings } from '../types'
+import { fingerprint } from '../hooks/gate'
 import { ADD, ATTENTION, PANE, START, list, saved, session } from './world'
 import type { Entry, Tooling } from './world'
 
@@ -665,4 +666,66 @@ test('G7: an escalation of wording since changed does not make the item the owne
   finish(1, json('Redis'))
   await world.clock.advance(2000)
   expect(saved(world)[0]?.selected).toEqual(['Redis'])
+})
+
+test('G1: a delegate verdict left pending by another session is routed when the lock is taken over', async ($, on) => {
+  const { world } = delegating($, on)
+  world.store[`lock:${ROOT}`] = { session: 's2', at: NOW }
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  expect(world.classified.length).toBe(0)
+
+  // s2 judged the item for the delegate, then went away before its run ended.
+  const filed = saved(world)[0] as unknown as ActionItem
+  const verdict = { route: 'delegate', reason: 'routine', hits: [], label: 'routine' }
+  world.store[`verdicts:${ROOT}`] = { 'pick-db': { fp: fingerprint(filed), verdict, isPending: true } }
+  await world.clock.advance(35000)
+
+  expect((await view($)).isElsewhere).toBeUndefined()
+  expect(saved(world)[0]?.answeredBy).toBe('delegate:generalist')
+  // Once answered, the verdict is no longer pending: Change does not route it again.
+  expect((world.store[`verdicts:${ROOT}`] as Record<string, { isPending?: boolean }>)['pick-db']?.isPending).toBeUndefined()
+})
+
+test('G1: an error later in a pass does not strand the items queued before it', async ($, on) => {
+  const { world } = delegating($, on)
+  await $.session.start(START)
+  await world.clock.settle()
+  // The store refuses every write of a verdict for the second item.
+  world.store = new Proxy(world.store, {
+    set(target, key, value) {
+      if (key === `verdicts:${ROOT}` && typeof value === 'object' && value !== null && 'q2' in value) throw new Error('store unavailable')
+      target[key as string] = value
+
+      return true
+    },
+  })
+  const item = (id: string, title: string) => ({ id, kind: 'decision', title, answer: { type: 'choice', options: ['Postgres', 'Redis'] } })
+  world.text = list(item('q1', 'Which database for the cache layer?'), item('q2', 'Which database for the session store?'))
+  await world.clock.advance(10000)
+
+  expect(saved(world)[0]?.answeredBy).toBe('delegate:generalist')
+  expect(saved(world)[1]?.response).toBeUndefined()
+})
+
+test('G1: an item the owner answered after its run was lost is not routed again on Change', async ($, on) => {
+  const { world } = delegating($, on)
+  world.store[`lock:${ROOT}`] = { session: 's2', at: NOW }
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  const filed = saved(world)[0] as unknown as ActionItem
+  const verdict = { route: 'delegate', reason: 'routine', hits: [], label: 'routine' }
+  world.store[`verdicts:${ROOT}`] = { 'pick-db': { fp: fingerprint(filed), verdict, isPending: true } }
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'pick:pick-db:1' })
+  await world.clock.advance(35000)
+  expect((world.store[`verdicts:${ROOT}`] as Record<string, { isPending?: boolean }>)['pick-db']?.isPending).toBeUndefined()
+
+  await ui.press({ key: 'change:pick-db' })
+  await world.clock.advance(10000)
+  expect(world.classified.length).toBe(0)
+  expect(saved(world)[0]?.response).toBeUndefined()
+  await ui.unmount()
 })

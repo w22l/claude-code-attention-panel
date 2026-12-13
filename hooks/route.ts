@@ -36,7 +36,9 @@ export type RouterDeps = {
 }
 
 type Job = { id: string; item: ActionItem; seen: string; fp: string; mode: Settings['mode']; extraReserved: Settings['extraReserved'] }
-type Verdicts = Record<string, { fp: string; verdict: Verdict }>
+// A verdict for the delegate is pending until its run ends: one that never
+// ended (its session went away, or a restart dropped its queue) is judged again.
+type Verdicts = Record<string, { fp: string; verdict: Verdict; isPending?: true }>
 
 const MAX_FAILURES = 3
 // Log entries carry at most this much of an item's title and of a reason, of a
@@ -56,7 +58,7 @@ async function loadVerdicts($: EngineInterface, root: string): Promise<Verdicts>
     const entry = one as { fp?: unknown; verdict?: { route?: unknown; reason?: unknown } } | null
     if (typeof entry?.fp !== 'string' || typeof entry.verdict?.reason !== 'string') continue
     if (entry.verdict.route !== 'owner' && entry.verdict.route !== 'delegate') continue
-    kept[id] = { fp: entry.fp, verdict: entry.verdict as Verdict }
+    kept[id] = { fp: entry.fp, verdict: entry.verdict as Verdict, ...((one as { isPending?: unknown }).isPending === true ? { isPending: true as const } : {}) }
   }
 
   return kept
@@ -78,6 +80,8 @@ let isReady = false
 let verdictTurn: Promise<unknown> = Promise.resolve()
 const queue: Job[] = []
 let isPumping = false
+// The id of the job taken off the queue and not yet ended.
+let inFlight: string | undefined
 // The session's counters: answers given, and runs failed in a row.
 let count = 0
 let failures = 0
@@ -126,6 +130,20 @@ function editVerdicts($: EngineInterface, root: string, edit: (v: Verdicts) => b
 
   return run
 }
+
+// The run ended with the item answered: its verdict stands, and is no longer pending.
+async function settle($: EngineInterface, root: string, id: string, fp: string): Promise<void> {
+  await editVerdicts($, root, verdicts => {
+    const one = verdicts[id]
+    if (one?.fp !== fp || one.isPending !== true) return false
+    verdicts[id] = { fp: one.fp, verdict: one.verdict }
+
+    return true
+  }).catch(() => undefined)
+}
+
+// Whether this session will run the item: in its queue, or running now.
+const isHeld = (id: string): boolean => inFlight === id || queue.some(job => job.id === id)
 
 async function mirror($: EngineInterface): Promise<void> {
   const escalated = Object.entries(escalations).filter(([id]) => reasons[id] === ESCALATED)
@@ -268,57 +286,69 @@ async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
 
     return
   }
-  if (!pausedBy && count >= settings.budget) pausedBy = 'budget'
-  // Of items sharing an id only the first counts: a press, and an answer, names the first.
-  const firsts = new Map<string, ActionItem>()
-  for (const item of await deps.items()) if (!firsts.has(item.id)) firsts.set(item.id, item)
-  const open = [...firsts.values()].filter(item => !item.done)
-  const openIds = new Set(open.map(item => item.id))
-  // A list that is missing or broken says nothing about what is closed: nothing is pruned then.
-  if (await deps.isListRead()) {
-    reasons = Object.fromEntries(Object.entries(reasons).filter(([id]) => openIds.has(id)))
-    escalations = Object.fromEntries(Object.entries(escalations).filter(([id]) => openIds.has(id)))
-    // A verdict goes when its item is no longer open; an answered item keeps it, so Change does not route it again.
-    await editVerdicts($, root, verdicts => {
-      const gone = Object.keys(verdicts).filter(id => !openIds.has(id))
-      for (const id of gone) delete verdicts[id]
+  // Whatever happens in the pass, what it queued is run.
+  try {
+    if (!pausedBy && count >= settings.budget) pausedBy = 'budget'
+    // Of items sharing an id only the first counts: a press, and an answer, names the first.
+    const firsts = new Map<string, ActionItem>()
+    for (const item of await deps.items()) if (!firsts.has(item.id)) firsts.set(item.id, item)
+    const open = [...firsts.values()].filter(item => !item.done)
+    const openIds = new Set(open.map(item => item.id))
+    // A list that is missing or broken says nothing about what is closed: nothing is pruned then.
+    if (await deps.isListRead()) {
+      reasons = Object.fromEntries(Object.entries(reasons).filter(([id]) => openIds.has(id)))
+      escalations = Object.fromEntries(Object.entries(escalations).filter(([id]) => openIds.has(id)))
+      // A verdict goes when its item is no longer open; an answered item keeps it, so Change does not route it again.
+      await editVerdicts($, root, verdicts => {
+        const gone = Object.keys(verdicts).filter(id => !openIds.has(id))
+        for (const id of gone) delete verdicts[id]
 
-      return gone.length > 0
-    })
-  }
-  const judged = await loadVerdicts($, root)
-  for (const item of open) {
-    if (item.response || settings.backlog.includes(item.id) || settings.ownerOnly.includes(item.id)) continue
-    const fp = fingerprint(item)
-    if (judged[item.id]?.fp === fp) continue
-    const verdict = await verdictFor($, item, root, settings)
-    // Kept before anything is done on it: a store that fails leaves the item unrouted, with the owner.
-    await editVerdicts($, root, verdicts => {
-      verdicts[item.id] = { fp, verdict }
+        return gone.length > 0
+      })
+    }
+    const judged = await loadVerdicts($, root)
+    for (const item of open) {
+      const was = judged[item.id]
+      if (item.response) {
+        // Answered by the owner after its run was lost: the verdict stands, so Change does not route it again.
+        if (was?.isPending && !isHeld(item.id)) await settle($, root, item.id, was.fp)
+        continue
+      }
+      if (settings.backlog.includes(item.id) || settings.ownerOnly.includes(item.id)) continue
+      const fp = fingerprint(item)
+      // A pending verdict this session does not hold is a run that never ended: judged again.
+      if (was?.fp === fp && !(was.isPending && !isHeld(item.id))) continue
+      const verdict = await verdictFor($, item, root, settings)
+      // Kept before anything is done on it: a store that fails leaves the item unrouted, with the owner.
+      await editVerdicts($, root, verdicts => {
+        verdicts[item.id] = verdict.route === 'delegate' ? { fp, verdict, isPending: true } : { fp, verdict }
 
-      return true
-    })
-    // A standing rule answers only what the gate would have sent to the delegate, and only while it has budget.
-    const now = verdict.route === 'delegate' && !pausedBy && ruleFor(item, settings.standingRules) ? await ruleNow($, root, item, settings) : undefined
-    // The answer is refused when the reply does not fit the item as it is now; then the delegate has it.
-    if (now && (await deps.answer(item.id, deps.shownOf(item), now.rule.reply, { kind: 'rule' }).catch(() => false))) {
-      delete reasons[item.id]
-      count += 1
-      if (count >= now.settings.budget) pausedBy = 'budget'
-      await note($, root, { id: item.id, title: item.title, route: 'rule', answer: now.rule.reply })
-      continue
+        return true
+      })
+      // A standing rule answers only what the gate would have sent to the delegate, and only while it has budget.
+      const now = verdict.route === 'delegate' && !pausedBy && ruleFor(item, settings.standingRules) ? await ruleNow($, root, item, settings) : undefined
+      // The answer is refused when the reply does not fit the item as it is now; then the delegate has it.
+      if (now && (await deps.answer(item.id, deps.shownOf(item), now.rule.reply, { kind: 'rule' }).catch(() => false))) {
+        delete reasons[item.id]
+        await settle($, root, item.id, fp)
+        count += 1
+        if (count >= now.settings.budget) pausedBy = 'budget'
+        await note($, root, { id: item.id, title: item.title, route: 'rule', answer: now.rule.reply })
+        continue
+      }
+      await note($, root, { id: item.id, title: item.title, route: verdict.route, reason: verdict.reason, hits: verdict.hits, ...(verdict.label ? { label: verdict.label } : {}) })
+      const at = queue.findIndex(job => job.id === item.id)
+      if (at !== -1) queue.splice(at, 1)
+      if (verdict.route === 'owner') reasons[item.id] = verdict.reason
+      else {
+        delete reasons[item.id]
+        queue.push({ id: item.id, item, seen: deps.shownOf(item), fp, mode: settings.mode, extraReserved: settings.extraReserved })
+      }
     }
-    await note($, root, { id: item.id, title: item.title, route: verdict.route, reason: verdict.reason, hits: verdict.hits, ...(verdict.label ? { label: verdict.label } : {}) })
-    const at = queue.findIndex(job => job.id === item.id)
-    if (at !== -1) queue.splice(at, 1)
-    if (verdict.route === 'owner') reasons[item.id] = verdict.reason
-    else {
-      delete reasons[item.id]
-      queue.push({ id: item.id, item, seen: deps.shownOf(item), fp, mode: settings.mode, extraReserved: settings.extraReserved })
-    }
+  } finally {
+    await mirror($).catch(() => undefined)
+    void pump($, deps)
   }
-  await mirror($)
-  void pump($, deps)
 }
 
 // An item the delegate did not answer goes back to the owner, with the reason.
@@ -373,9 +403,11 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
 
     return
   }
-  // Answered or closed while it waited: nothing to run, the owner has it.
+  // Answered or closed while it waited: nothing to run, the owner has it. An
+  // item not found stays pending, so a later pass that finds it open routes it.
   const now = (await deps.items()).find(item => item.id === job.id)
-  if (!now || now.done || now.response) return
+  if (!now || now.done) return
+  if (now.response) return void (await settle($, root, job.id, job.fp))
   // Reworded in a way the fingerprint does not see (recommended options): the owner takes it.
   if (deps.shownOf(now) !== job.seen) {
     await keep($, root, job, 'kept for you: delegate invalid')
@@ -408,6 +440,7 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
     }
     const isWritten = await deps.answer(job.id, job.seen, result.reply, { kind: 'delegate', persona: persona.name, reasoning }).catch(() => false)
     if (isWritten) {
+      await settle($, root, job.id, job.fp)
       count += 1
       failures = 0
       if (count >= fresh.budget) pausedBy = 'budget'
@@ -451,6 +484,7 @@ async function pump($: EngineInterface, deps: RouterDeps): Promise<void> {
   isPumping = true
   try {
     for (let job = queue.shift(); job !== undefined; job = queue.shift()) {
+      inFlight = job.id
       try {
         await runJob($, deps, job)
       } catch (error) {
@@ -464,6 +498,7 @@ async function pump($: EngineInterface, deps: RouterDeps): Promise<void> {
           await note($, root, { id: job.id, title: job.item.title, route: 'delegate', outcome: 'failed', why })
         }
       } finally {
+        inFlight = undefined
         running = undefined
         await mirror($).catch(() => undefined)
       }
