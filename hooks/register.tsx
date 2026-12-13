@@ -5,7 +5,8 @@ import type { ActionItem, AnswerSpec, AnswerType, Board, DelegationView, Draft, 
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, formatOf, isEntry, readAnswer, text } from './format'
 import { markOverturned } from './log'
 import { DEFAULTS, isPlainName, loadSettings, saveSettings } from './personas'
-import { type By, type RouterDeps, kickRouting, resume, shownMode, startRouting } from './route'
+import { type By, type RouterDeps, changeDelegation, kickRouting, resume, shownMode, startRouting } from './route'
+import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
 
 const PANE = 'attention'
 const TITLE = 'Needs your attention'
@@ -259,6 +260,20 @@ function routerDeps($: EngineInterface, file: string, isTelling: boolean): Route
     },
   }
 }
+
+// What setup needs of the mod: the project, and a change of settings made as the owner.
+function setupDeps($: EngineInterface, file: string, isTelling: boolean): SetupDeps {
+  return {
+    root: () => projectRoot($),
+    change: edit => changeDelegation($, routerDeps($, file, isTelling), edit),
+  }
+}
+
+// Where a run of the command came from that is the owner's own: typed at the
+// terminal, sent from their phone or Slack, or their own SDK host. A plugin, a
+// peer session or the model's own channels cannot change the mode.
+const OWNER_ORIGINS = ['composer', 'bridge', 'sdk', 'slack-ping']
+const MODES = ['off', 'partial', 'full'] as const
 
 // Every read of the list ends with a routing pass, which runs on its own and
 // is never waited for here.
@@ -741,6 +756,7 @@ export const register: Register = (on, options) => {
     // Delegation starts first, so the items open now are known as the owner's
     // before any routing pass can judge them. Nothing here is waited for.
     startRouting($, routerDeps($, file, isTelling))
+    startSetup($)
     // The start waits for the first read, but not for long: a slow disk or a
     // slow git must not hold the session up. The pane and the timer wait for
     // the read itself.
@@ -822,7 +838,25 @@ export const register: Register = (on, options) => {
     return done
   })
 
-  on('command.run', { command: 'attention' }, async $ => {
+  on('command.run', { command: 'attention' }, async ($, e) => {
+    const [verb = '', ...rest] = String(e.args ?? '').trim().split(/\s+/).filter(Boolean)
+    if (verb === 'mode') {
+      const mode = MODES.find(m => m === rest[0])
+      if (rest.length !== 1 || mode === undefined) return { text: 'Use /attention mode off, partial or full.' }
+      if (!OWNER_ORIGINS.includes(e.origin.kind)) return { text: 'Only you can change the delegation mode: type /attention mode in the prompt.' }
+      const why = await changeDelegation($, routerDeps($, file, isTelling), s => ({ ...s, mode }))
+
+      return { text: why ?? `Delegation is now ${mode}.` }
+    }
+    if (verb === 'log' || verb === 'setup') {
+      if (verb === 'log') await openLog($)
+      else await openSetup($, await projectRoot($))
+      await $.ui.open({ id: PANE, title: TITLE })
+
+      return { text: verb === 'log' ? 'Decision log opened in the attention pane.' : 'Setup opened in the attention pane.' }
+    }
+    if (verb !== '') return { text: 'Use /attention, /attention mode off|partial|full, /attention log or /attention setup.' }
+    await closeViews($)
     await refresh($, file)
     await $.ui.open({ id: PANE, title: TITLE })
     const state = await read($, board)
@@ -847,6 +881,9 @@ export const register: Register = (on, options) => {
     // surface then leaves out of the drawing.
     const Input = e.surface !== 'mobile' && 'Input' in table ? table.Input : undefined
     await loaded
+    // Setup or the log, when one is open, stands in place of the list.
+    const view = await drawViews($, table, e.surface, setupDeps($, file, isTelling))
+    if (view !== undefined) return view
     const now = await $.clock.now()
     const state = await read($, board)
     const begun = await read($, drafts)

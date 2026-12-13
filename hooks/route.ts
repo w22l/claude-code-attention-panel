@@ -143,6 +143,38 @@ export async function resume($: EngineInterface): Promise<void> {
   await mirror($)
 }
 
+// The owner changes delegation settings (`/attention mode`, or Save in setup). Read
+// fresh and changed by `edit`, so rules, owner-only ids and the backlog are kept.
+// Turning on from off records the items open now as the owner's, in the same write
+// as the mode; a list that cannot be read keeps delegation off. The pane's view and
+// the status line follow at once. Returns why nothing changed, or undefined.
+export async function changeDelegation(
+  $: EngineInterface,
+  deps: Pick<RouterDeps, 'root' | 'openNow'>,
+  edit: (s: Settings) => Settings,
+): Promise<string | undefined> {
+  const root = await deps.root()
+  const before = await loadSettings($, root)
+  let next = edit(before)
+  const isTurningOn = before.mode === 'off' && next.mode !== 'off'
+  if (isTurningOn) {
+    const open = await deps.openNow()
+    if (open === undefined) return 'The action list cannot be read now, so delegation stays off. Repair the file, then try again.'
+    next = { ...next, backlog: open }
+  }
+  await saveSettings($, root, next)
+  shown = await loadSettings($, root)
+  // Setting the mode again is how a missing opencode is lifted.
+  if (isTurningOn && pausedBy === 'no-opencode') {
+    pausedBy = undefined
+    failures = 0
+  }
+  await mirror($)
+  kickRouting()
+
+  return undefined
+}
+
 // Settings are read fresh before each change, so a change made elsewhere is kept.
 async function changeSettings($: EngineInterface, root: string, edit: (s: Settings) => Settings): Promise<void> {
   const next = edit(await loadSettings($, root))

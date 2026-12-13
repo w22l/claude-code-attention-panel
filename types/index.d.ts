@@ -108,7 +108,8 @@ export type DelegationView = {
   running?: string // item id being answered
   reasons: Record<string, string> // item id -> "kept for you: publish"
 }
-export type SetupView = { step: number; draft: Record<string, string> } | null
+// The guided setup's step and what the owner has entered so far; null when setup is closed.
+export type SetupView = { step: 1 | 2 | 3 | 4 | 5 | 6; draft: Record<string, string> } | null
 
 declare module 'claude-code' {
   interface PluginState {
@@ -117,6 +118,8 @@ declare module 'claude-code' {
       drafts: Shaped<Drafts>
       delegation: Shaped<DelegationView>
       setup: Shaped<SetupView>
+      // Whether the pane shows the decision log in place of the list.
+      logView: Shaped<boolean>
     }
   }
 }
