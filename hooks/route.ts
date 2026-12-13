@@ -453,6 +453,8 @@ async function pump($: EngineInterface, deps: RouterDeps): Promise<void> {
 export function startRouting($: EngineInterface, deps: RouterDeps): void {
   // A session started again in this module starts its counts, queue and reasons
   // again too. A run under way finishes; what waited in the queue is the owner's.
+  // The items open now are recorded again: until that works no item is judged.
+  isReady = false
   count = 0
   failures = 0
   pausedBy = undefined

@@ -577,3 +577,25 @@ test('an escalated item shows the reasoning of the delegate under the reason', a
   expect(await dimOf(ui, 'Not enough facts to pick a database.')).toBe(true)
   await ui.unmount()
 })
+
+// Gemini review fixes.
+
+test('G5: a second start whose list cannot be read judges nothing open then', async ($, on) => {
+  const { world, calls } = delegating($, on)
+  await $.session.start(START)
+  await world.clock.settle()
+  // Raised while delegation was off, so open, unjudged, at the second start.
+  world.store[`settings:${ROOT}`] = { ...settingsOf(world), mode: 'off' }
+  await add($, world, DB)
+  world.store[`settings:${ROOT}`] = { ...settingsOf(world), mode: 'partial' }
+  world.readFailure = 'EIO: i/o error'
+  await $.session.start(START)
+  await world.clock.settle()
+  world.readFailure = undefined
+  await world.clock.advance(10000)
+
+  expect(saved(world)[0]?.response).toBeUndefined()
+  expect(argvs(calls, 'opencode').length).toBe(0)
+  expect(world.classified.length).toBe(0)
+  expect(settingsOf(world).backlog).toEqual(['pick-db'])
+})
