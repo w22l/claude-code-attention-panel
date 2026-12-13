@@ -60,6 +60,8 @@ export function session(on: On, initial?: string, now?: number) {
     // One read of the settings waits for this, with the value as it stood when
     // asked: a test sets it to stand for a store that answers slowly.
     settingsHold: undefined as Promise<void> | undefined,
+    // The next classifier call waits for this, as a slow model would.
+    classifyHold: undefined as Promise<void> | undefined,
     // Files other than the list, by absolute path.
     files: {} as Record<string, string>,
     // The mod's store, the session id, and the classifier (label it returns,
@@ -178,7 +180,12 @@ export function session(on: On, initial?: string, now?: number) {
   on('store.keys', () => ({ value: Object.keys(world.store) }))
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
   on('session.id', () => ({ value: world.sessionId }))
-  on('model.classify', (_, e) => {
+  on('model.classify', async (_, e) => {
+    const hold = world.classifyHold
+    if (hold !== undefined) {
+      world.classifyHold = undefined
+      await hold
+    }
     world.classified.push(e.text)
     if (world.isClassifyFailing) throw new Error('classify failed')
 

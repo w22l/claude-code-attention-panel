@@ -93,7 +93,8 @@ export type LogEntry = {
   answer?: Reply
   reasoning?: string
   durationMs?: number
-  outcome?: 'answered' | 'escalated' | 'invalid' | 'timeout' | 'failed'
+  // `stopped`: the run never began, as another session took the lock; that session routes the item.
+  outcome?: 'answered' | 'escalated' | 'invalid' | 'timeout' | 'failed' | 'stopped'
   // Why a run's outcome was not an answer written to the item.
   why?: string
   overturned?: boolean

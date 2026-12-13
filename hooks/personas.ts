@@ -81,7 +81,7 @@ const CATEGORIES: readonly Category[] = [
   'security',
   'permission',
 ]
-const LOCK_STALE_MS = 30000
+export const LOCK_STALE_MS = 30000
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const positiveInt = (v: unknown, fallback: number): number =>

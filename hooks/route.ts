@@ -6,7 +6,7 @@ import { runDelegate, sweepRuns } from './delegate'
 import { formatOf } from './format'
 import { fingerprint, judge } from './gate'
 import { appendLog, forgetStale } from './log'
-import { claimLock, DEFAULTS, editSettings, loadPersonas, loadSettings } from './personas'
+import { claimLock, DEFAULTS, editSettings, loadPersonas, LOCK_STALE_MS, loadSettings } from './personas'
 
 // What the pane shows of delegation in this session.
 export const delegation = atom(
@@ -38,7 +38,10 @@ export type RouterDeps = {
 type Job = { id: string; item: ActionItem; seen: string; fp: string; mode: Settings['mode']; extraReserved: Settings['extraReserved'] }
 // A verdict for the delegate is pending until its run ends: one that never
 // ended (its session went away, or a restart dropped its queue) is judged again.
-type Verdicts = Record<string, { fp: string; verdict: Verdict; isPending?: true }>
+// `holder` is the session that will run it, and `at` when that session last said
+// so: it renews `at` on every pass while it holds the item, even without the lock.
+type Pending = { fp: string; verdict: Verdict; isPending?: true; holder?: string; at?: number }
+type Verdicts = Record<string, Pending>
 
 const MAX_FAILURES = 3
 // Log entries carry at most this much of an item's title and of a reason, of a
@@ -58,7 +61,14 @@ async function loadVerdicts($: EngineInterface, root: string): Promise<Verdicts>
     const entry = one as { fp?: unknown; verdict?: { route?: unknown; reason?: unknown } } | null
     if (typeof entry?.fp !== 'string' || typeof entry.verdict?.reason !== 'string') continue
     if (entry.verdict.route !== 'owner' && entry.verdict.route !== 'delegate') continue
-    kept[id] = { fp: entry.fp, verdict: entry.verdict as Verdict, ...((one as { isPending?: unknown }).isPending === true ? { isPending: true as const } : {}) }
+    const extra = one as { isPending?: unknown; holder?: unknown; at?: unknown }
+    kept[id] = {
+      fp: entry.fp,
+      verdict: entry.verdict as Verdict,
+      ...(extra.isPending === true ? { isPending: true as const } : {}),
+      ...(extra.isPending === true && typeof extra.holder === 'string' ? { holder: extra.holder } : {}),
+      ...(extra.isPending === true && typeof extra.at === 'number' ? { at: extra.at } : {}),
+    }
   }
 
   return kept
@@ -145,6 +155,42 @@ async function settle($: EngineInterface, root: string, id: string, fp: string):
 
 // Whether this session will run the item: in its queue, or running now.
 const isHeld = (id: string): boolean => inFlight === id || queue.some(job => job.id === id)
+
+// A pending verdict whose run will not end: this session's and not held, or another
+// session's that has not renewed it for 30 s, or one no session holds.
+function isLost(id: string, one: Pending, me: string, now: number): boolean {
+  if (one.isPending !== true) return false
+  if (one.holder === me) return !isHeld(id)
+
+  return one.holder === undefined || one.at === undefined || now - one.at > LOCK_STALE_MS
+}
+
+// Every pass, with or without the lock, the session says again that it holds what it holds.
+async function renew($: EngineInterface, root: string, me: string, now: number): Promise<void> {
+  if (inFlight === undefined && queue.length === 0) return
+  await editVerdicts($, root, verdicts => {
+    let isChanged = false
+    for (const [id, one] of Object.entries(verdicts)) {
+      if (one.isPending !== true || one.holder !== me || !isHeld(id)) continue
+      verdicts[id] = { ...one, at: now }
+      isChanged = true
+    }
+
+    return isChanged
+  }).catch(() => undefined)
+}
+
+// A job this session will not run after all: the pending verdict is let go, so the
+// session that holds the lock routes the item at once.
+async function release($: EngineInterface, root: string, job: Job): Promise<void> {
+  await editVerdicts($, root, verdicts => {
+    const one = verdicts[job.id]
+    if (one?.fp !== job.fp || one.isPending !== true) return false
+    verdicts[job.id] = { fp: one.fp, verdict: one.verdict, isPending: true }
+
+    return true
+  }).catch(() => undefined)
+}
 
 async function mirror($: EngineInterface): Promise<void> {
   const escalated = Object.entries(escalations).filter(([id]) => reasons[id] === ESCALATED)
@@ -281,7 +327,10 @@ async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
     return
   }
   // The beat that keeps the lock: every pass claims it again.
-  isElsewhere = !(await claimLock($, root, await $.clock.now()))
+  const me = await $.session.id()
+  const now = await $.clock.now()
+  isElsewhere = !(await claimLock($, root, now))
+  await renew($, root, me, now)
   if (isElsewhere) {
     await mirror($)
 
@@ -308,33 +357,41 @@ async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
       })
     }
     const judged = await loadVerdicts($, root)
+    // Taken now: a run that ends while the pass goes on is not lost.
+    const lost = new Set(Object.entries(judged).filter(([id, one]) => isLost(id, one, me, now)).map(([id]) => id))
     for (const item of open) {
       const was = judged[item.id]
       if (item.response) {
         // Answered by the owner after its run was lost: the verdict stands, so Change does not route it again.
-        if (was?.isPending && !isHeld(item.id)) await settle($, root, item.id, was.fp)
+        if (lost.has(item.id) && was !== undefined) await settle($, root, item.id, was.fp)
         continue
       }
       if (settings.backlog.includes(item.id) || settings.ownerOnly.includes(item.id)) continue
       const fp = fingerprint(item)
-      // A pending verdict this session does not hold is a run that never ended: judged again.
-      if (was?.fp === fp && !(was.isPending && !isHeld(item.id))) continue
+      // A pending verdict whose run will not end is judged again.
+      if (was?.fp === fp && !lost.has(item.id)) continue
       const verdict = await verdictFor($, item, root, settings)
       // Kept before anything is done on it: a store that fails leaves the item unrouted, with the owner.
+      // Written only over the entry the pass saw: one changed meanwhile (a run that ended, another
+      // session's verdict) stands, and the item waits for the next pass.
+      let isSame = true
       await editVerdicts($, root, verdicts => {
-        verdicts[item.id] = verdict.route === 'delegate' ? { fp, verdict, isPending: true } : { fp, verdict }
+        isSame = JSON.stringify(verdicts[item.id]) === JSON.stringify(was)
+        if (!isSame) return false
+        verdicts[item.id] = verdict.route === 'delegate' ? { fp, verdict, isPending: true, holder: me, at: now } : { fp, verdict }
 
         return true
       })
+      if (!isSame) continue
       // A standing rule answers only what the gate would have sent to the delegate, and only while it has budget.
-      const now = verdict.route === 'delegate' && !pausedBy && ruleFor(item, settings.standingRules) ? await ruleNow($, root, item, settings) : undefined
+      const byRule = verdict.route === 'delegate' && !pausedBy && ruleFor(item, settings.standingRules) ? await ruleNow($, root, item, settings) : undefined
       // The answer is refused when the reply does not fit the item as it is now; then the delegate has it.
-      if (now && (await deps.answer(item.id, deps.shownOf(item), now.rule.reply, { kind: 'rule' }).catch(() => false))) {
+      if (byRule && (await deps.answer(item.id, deps.shownOf(item), byRule.rule.reply, { kind: 'rule' }).catch(() => false))) {
         delete reasons[item.id]
         await settle($, root, item.id, fp)
         count += 1
-        if (count >= now.settings.budget) pausedBy = 'budget'
-        await note($, root, { id: item.id, title: item.title, route: 'rule', answer: now.rule.reply })
+        if (count >= byRule.settings.budget) pausedBy = 'budget'
+        await note($, root, { id: item.id, title: item.title, route: 'rule', answer: byRule.rule.reply })
         continue
       }
       await note($, root, { id: item.id, title: item.title, route: verdict.route, reason: verdict.reason, hits: verdict.hits, ...(verdict.label ? { label: verdict.label } : {}) })
@@ -399,9 +456,10 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
   shown = settings
   const stop = stopOf(settings, job)
   if (stop === ELSEWHERE) {
-    // Shown here, but the stored verdict stays pending: the session that holds the lock routes the item.
+    // Shown here, but the stored verdict stays pending and is let go: the session that holds the lock routes the item.
     reasons[job.id] = stop
-    await note($, root, { id: job.id, title: job.item.title, route: 'owner', reason: stop })
+    await release($, root, job)
+    await note($, root, { id: job.id, title: job.item.title, route: 'delegate', outcome: 'stopped', why: 'lock moved' })
 
     return
   }

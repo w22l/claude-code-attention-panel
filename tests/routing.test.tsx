@@ -745,10 +745,65 @@ test('G1: a job a session cannot run because another took the lock stays routabl
   await world.clock.advance(2000)
   expect((await view($)).reasons['pick-queue']).toBe('kept for you: delegation runs in another session')
   expect((world.store[`verdicts:${ROOT}`] as Record<string, { isPending?: boolean }>)['pick-queue']?.isPending).toBe(true)
+  // Round 2, M4: the log says the run stopped because the lock moved, not that the item went to the owner.
+  const stopped = logOf(world).filter(entry => entry.id === 'pick-queue').at(-1)
+  expect(stopped).toMatchObject({ route: 'delegate', outcome: 'stopped', why: 'lock moved' })
 
   // That session goes away: this one takes the lock back and routes the item.
   await world.clock.advance(35000)
   finish(1, json('Redis'))
   await world.clock.advance(2000)
   expect(saved(world)[1]?.selected).toEqual(['Redis'])
+})
+
+// Round 2.
+
+test('C1: a run that ends while the pass waits on the classifier is not run again', async ($, on) => {
+  const { world, calls, finish } = delegating($, on, { isPane: true })
+  let release: () => void = () => undefined
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  const splits = () => argvs(calls, 'cmux').filter(argv => argv[1] === 'new-split').length
+  expect((await view($)).running).toBe('pick-db')
+
+  // A new item ahead of it in the list: the pass waits on its classifier while the run ends.
+  world.classifyHold = new Promise<void>(resolve => (release = resolve))
+  const fresh = { id: 'name', kind: 'decision', title: 'Which name for the helper?', answer: { type: 'choice', options: ['a', 'b'] } }
+  world.text = list(fresh, ...saved(world))
+  await world.clock.advance(5000)
+  finish(0, json('escalate', 'Not enough facts.'))
+  await world.clock.advance(2000)
+  release()
+  await world.clock.advance(10000)
+
+  // One run for pick-db, one for the new item: pick-db is not run again.
+  expect(splits()).toBe(2)
+  expect((await view($)).reasons['pick-db']).toBe('kept for you: delegate escalated')
+  expect((await view($)).escalations?.['pick-db']).toBe('Not enough facts.')
+  const stored = (world.store[`verdicts:${ROOT}`] as Record<string, { verdict: { route: string; reason: string } }>)['pick-db']
+  expect(stored?.verdict).toMatchObject({ route: 'owner', reason: 'kept for you: delegate escalated' })
+})
+
+test('I2: an item pending under a session still alive is not run again here, until that session goes quiet', async ($, on) => {
+  const { world, calls } = delegating($, on)
+  world.store[`lock:${ROOT}`] = { session: 's2', at: NOW }
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  expect(world.classified.length).toBe(0)
+
+  // s2 judged it and is running it; its lock has just moved to this session.
+  const filed = saved(world)[0] as unknown as ActionItem
+  const verdict = { route: 'delegate', reason: 'routine', hits: [], label: 'routine' }
+  world.store[`verdicts:${ROOT}`] = { 'pick-db': { fp: fingerprint(filed), verdict, isPending: true, holder: 's2', at: world.clock.now() } }
+  delete world.store[`lock:${ROOT}`]
+  await world.clock.advance(10000)
+  expect(world.classified.length).toBe(0)
+  expect(argvs(calls, 'opencode').length).toBe(0)
+
+  // s2 stops renewing its claim: past 30 s the item is routed here.
+  await world.clock.advance(30000)
+  expect(saved(world)[0]?.answeredBy).toBe('delegate:generalist')
+  expect(argvs(calls, 'opencode').length).toBe(1)
 })
