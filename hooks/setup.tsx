@@ -37,6 +37,7 @@ const LOG_LINES = 20
 const RULE_CLIP = 80
 const TELL = 'Delegated answers are always told to Claude, even when "Tell Claude when you answer" is off.'
 const BAD_NAME = 'Use letters, digits, - or _ for the name.'
+const NAME_TAKEN = 'A persona with that name exists; pick it in the list or use another name.'
 const BAD_MODEL = 'A model id may use letters, digits and . _ : / @ - only, and may not start with -.'
 const BAD_LIMITS = 'Budget and time limit must be whole numbers above 0.'
 // The item a model test answers: fixed, so nothing of the owner's reaches the model.
@@ -199,7 +200,10 @@ async function onNext($: EngineInterface): Promise<void> {
     case 2:
       return goTo($, isOn(d, 'isNew') ? 3 : 4)
     case 3: {
-      if (!isPlainName((d['new-name'] ?? '').trim())) return void (await refuse($, BAD_NAME))
+      const name = (d['new-name'] ?? '').trim()
+      if (!isPlainName(name)) return void (await refuse($, BAD_NAME))
+      // A new persona never replaces a stored one of the same name.
+      if ((await loadPersonas($)).some(p => p.name === name)) return void (await refuse($, NAME_TAKEN))
       if (['new-field', 'new-values', 'new-escalate'].some(key => (d[key] ?? '').trim() === '')) {
         return void (await refuse($, 'Answer all four questions.'))
       }
@@ -273,7 +277,7 @@ async function onSave($: EngineInterface, deps: SetupDeps): Promise<void> {
     if (budget === undefined || timeLimitSec === undefined) return void (await refuse($, BAD_LIMITS))
     const persona = personaOf(d, personas)
     if (isOn(d, 'isNew') && persona === undefined) return void (await refuse($, BAD_NAME))
-    if (persona && (isOn(d, 'isNew') || persona.model !== personas.find(p => p.name === persona.name)?.model)) await savePersona($, persona)
+    if (persona && isOn(d, 'isNew') && personas.some(p => p.name === persona.name)) return void (await refuse($, NAME_TAKEN))
     const mode = MODES.find(m => m === d.mode) ?? 'off'
     const why = await deps.change(s => ({
       ...s,
@@ -285,6 +289,8 @@ async function onSave($: EngineInterface, deps: SetupDeps): Promise<void> {
       extraReserved: [...s.extraReserved.filter(c => !EXTRA.includes(c)), ...EXTRA.filter(c => isOn(d, `reserve:${c}`))],
     }))
     if (why !== undefined) return void (await refuse($, why))
+    // Written only once the settings are: a refused save leaves nothing half-done.
+    if (persona && (isOn(d, 'isNew') || persona.model !== personas.find(p => p.name === persona.name)?.model)) await savePersona($, persona)
     await update($, setup, () => null)
     await $.ui.toast('Delegation settings saved.')
   } catch {

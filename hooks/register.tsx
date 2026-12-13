@@ -270,9 +270,10 @@ function setupDeps($: EngineInterface, file: string, isTelling: boolean): SetupD
 }
 
 // Where a run of the command came from that is the owner's own: typed at the
-// terminal, sent from their phone or Slack, or their own SDK host. A plugin, a
-// peer session or the model's own channels cannot change the mode.
-const OWNER_ORIGINS = ['composer', 'bridge', 'sdk', 'slack-ping']
+// terminal, or sent from their phone or Slack. A plugin, a peer session, the
+// model's own channels and an SDK host (whose prompt may be built from untrusted
+// text) cannot change the mode.
+const OWNER_ORIGINS = ['composer', 'bridge', 'slack-ping']
 const MODES = ['off', 'partial', 'full'] as const
 
 // Every read of the list ends with a routing pass, which runs on its own and

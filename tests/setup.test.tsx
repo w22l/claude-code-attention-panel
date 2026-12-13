@@ -400,3 +400,60 @@ test('mobile setup sends you to a terminal', async ($, on) => {
   await ui.unmount()
   void world
 })
+
+test('only the owner origins change the mode: not the SDK host', async ($, on) => {
+  const world = world0($, on)
+  await $.session.start(START)
+  const run = (kind: string, m: string) => $.command.run({ ...mode(`mode ${m}`), origin: { kind } } as unknown as typeof ATTENTION)
+
+  expect((await run('sdk', 'full')).text).toContain('Only you can change')
+  expect(world.store[`settings:${ROOT}`]).toBeUndefined()
+  expect((await run('composer', 'partial')).text).toBe('Delegation is now partial.')
+  expect((await run('bridge', 'full')).text).toBe('Delegation is now full.')
+  expect((await run('slack-ping', 'off')).text).toBe('Delegation is now off.')
+  expect(settingsOf(world).mode).toBe('off')
+})
+
+test('a new persona may not take the name of an existing one', async ($, on) => {
+  const world = world0($, on)
+  await $.session.start(START)
+  const { ui } = await openSetup($, world)
+  await next(ui, world)
+  await next(ui, world, 'persona:new')
+  await next(ui, world)
+  await ui.input({ key: 'new-name', text: 'aec-expert', kind: 'change' })
+  await ui.input({ key: 'new-field', text: 'corporate tax' })
+  await ui.input({ key: 'new-values', text: 'accuracy' })
+  await ui.input({ key: 'new-escalate', text: 'deadlines' })
+  await next(ui, world)
+
+  expect(await ui.find({ type: 'Text', text: 'A persona with that name exists; pick it in the list or use another name.' })).toBeDefined()
+  expect(await stepOf(ui)).toBe('Setup, step 3 of 6: new persona')
+  expect(world.store.personas).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a save the settings refuse writes no persona either', async ($, on) => {
+  const world = world0($, on)
+  await $.session.start(START)
+  const { ui } = await openSetup($, world)
+  await next(ui, world, 'mode:partial')
+  await next(ui, world)
+  await next(ui, world, 'persona:new')
+  await next(ui, world)
+  await ui.input({ key: 'new-name', text: 'tax-advisor', kind: 'change' })
+  await ui.input({ key: 'new-field', text: 'corporate tax' })
+  await ui.input({ key: 'new-values', text: 'accuracy' })
+  await ui.input({ key: 'new-escalate', text: 'deadlines' })
+  for (let i = 0; i < 3; i++) await next(ui, world)
+  expect(await stepOf(ui)).toBe('Setup, step 6 of 6: summary')
+  // The list cannot be read now: turning on is refused.
+  world.text = 'not json'
+  await next(ui, world, 'setup-save')
+
+  expect(await ui.find({ type: 'Text', text: /cannot be read now/ })).toBeDefined()
+  expect(world.store.personas).toBeUndefined()
+  expect(world.store[`settings:${ROOT}`]).toBeUndefined()
+  expect(await stepOf(ui)).toBe('Setup, step 6 of 6: summary')
+  await ui.unmount()
+})
