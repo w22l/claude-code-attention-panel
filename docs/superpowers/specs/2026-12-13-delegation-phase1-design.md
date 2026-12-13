@@ -444,3 +444,8 @@ Review found that an answer the delegate writes to a file in its run folder can 
 - The time limit applies to the spawned process; at the limit the panel stops it and the item goes to the owner.
 - The integrity re-check of persona.md, item.json and opencode.json stays.
 - What this does not fix: Claude runs as the owner's OS user, so a deliberate attempt could still, for example, replace the opencode program. Only an OS sandbox or a separate account closes that; it is outside phase 1 and the README says so.
+
+
+## Amendment, 2026-12-14: live test (owner's decision)
+
+The live test found that standalone opencode does not discover local Ollama models, so the run folder's opencode.json also declares the `ollama` provider for the persona's model (verified live: the model answered and every tool was refused by the policy). The progress pane is closed by its full `surface:<n>` reference. The default time limit is 600 s, after a cold model load took 263 s.
