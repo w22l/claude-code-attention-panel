@@ -13,7 +13,7 @@ export const POLICY = '{"policies":[{"action":"tool.use","resource":"*","effect"
 
 const OLLAMA = 'ollama/'
 
-// The run folder's opencode.json for a model. Standalone opencode does not
+// The run config for a model, passed to opencode inline in its environment. Standalone opencode does not
 // discover local Ollama models, so an `ollama/<name>` model is declared as a
 // provider next to the policy. Any other provider gets the policy alone.
 export function runConfig(model: string): string {
@@ -162,12 +162,12 @@ async function delegate($: EngineInterface, dir: string, model: string, limitMs:
   const progress = `${dir}/progress.log`
   // `tail -f` gives up on a file that is not there yet.
   await $.fs.write(progress, '').catch(() => undefined)
-  // opencode runs standalone, with the policy named in OPENCODE_CONFIG: the
-  // background service ignores that variable, and may be told to skip the folder's config.
+  // opencode runs standalone, with the config inline in OPENCODE_CONFIG_CONTENT
+  // (no file Claude could edit) and any config file in the folder ignored.
   const child = $.process.spawn({
     argv: ['opencode', 'run', '--standalone', '-m', model, '--file', `${dir}/persona.md`, '--file', `${dir}/item.json`, INSTRUCTION],
     cwd: dir,
-    env: { OPENCODE_CONFIG: `${dir}/opencode.json` },
+    env: { OPENCODE_CONFIG_CONTENT: runConfig(model), OPENCODE_DISABLE_PROJECT_CONFIG: '1' },
     input: '',
   })
   let isOver = false
@@ -264,13 +264,15 @@ export async function runDelegate($: EngineInterface, input: Input): Promise<Run
     const card = { title: item.title, detail: item.detail, recommendation: item.recommendation, answer_type: format.type, options: format.options }
     // The exact text of the run files, kept here: they are read back after the
     // run, and any difference means something changed them while it ran.
-    // Residual: a policy file changed before opencode reads it could let that
-    // one run use tools; its answer is still discarded below.
+    // The policy is no longer a file: it goes to opencode in its environment.
+    // Residual: Claude runs as the owner's OS user, so it could still replace
+    // the opencode program itself.
     const written = {
       'persona.md': `# ${persona.name}\n\n${persona.instructions}`,
       'item.json': JSON.stringify(card, null, 2),
-      'opencode.json': runConfig(persona.model),
     }
+    // The folder is new, so a config file in it was put there by something else.
+    if ((await $.fs.read(`${dir}/opencode.json`).catch(() => undefined)) !== undefined) return await failed('unexpected config file')
     for (const [file, text] of Object.entries(written)) await $.fs.write(`${dir}/${file}`, text)
 
     const limitMs = Math.max(1, timeLimitSec) * 1000

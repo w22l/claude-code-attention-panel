@@ -43,7 +43,7 @@ const configOf = async (model: string): Promise<{ fake: ReturnType<typeof fakeEn
   const fake = paneFake()
   await runDelegate(fake.engine, { item: CHOICE, persona: { ...PERSONA, model }, timeLimitSec: 300 })
 
-  return { fake, text: fake.files[`${dirOf(fake)}/opencode.json`]! }
+  return { fake, text: fake.spawns[0]?.env?.OPENCODE_CONFIG_CONTENT ?? '' }
 }
 
 test('an ollama model is declared in the run config', async () => {
@@ -315,8 +315,6 @@ test('the spawn gets the policy and absolute paths', async () => {
   const dir = dirOf(fake)
   expect(dir.startsWith('/home/me/.claude/attention-panel/runs/pick-db-')).toBe(true)
   expect(fake.runs[0]?.argv).toEqual(['mkdir', '-p', dir])
-  // The default test persona's model is ollama/qwen, so its run config declares the provider.
-  expect(fake.files[`${dir}/opencode.json`]).toBe(runConfig('ollama/qwen'))
   expect(POLICY).toBe('{"policies":[{"action":"tool.use","resource":"*","effect":"deny"}]}')
   expect(fake.files[`${dir}/persona.md`]).toBe('# generalist\n\nPrefer the simple option.')
   expect(JSON.parse(fake.files[`${dir}/item.json`]!)).toEqual({
@@ -329,10 +327,35 @@ test('the spawn gets the policy and absolute paths', async () => {
     {
       argv: ['opencode', 'run', '--standalone', '-m', 'ollama/qwen', '--file', `${dir}/persona.md`, '--file', `${dir}/item.json`, INSTRUCTION],
       cwd: dir,
-      env: { OPENCODE_CONFIG: `${dir}/opencode.json` },
+      // The default test persona's model is ollama/qwen, so its run config declares the provider.
+      env: { OPENCODE_CONFIG_CONTENT: runConfig('ollama/qwen'), OPENCODE_DISABLE_PROJECT_CONFIG: '1' },
       input: '',
     },
   ])
+})
+
+test('the run config goes inline in the environment', async () => {
+  const fake = paneFake()
+  expect((await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })).outcome).toBe('answered')
+  const env = fake.spawns[0]?.env
+  expect(env?.OPENCODE_CONFIG_CONTENT).toBe(runConfig('ollama/qwen'))
+  expect(env?.OPENCODE_DISABLE_PROJECT_CONFIG).toBe('1')
+  expect(env).not.toHaveProperty('OPENCODE_CONFIG')
+  expect(Object.keys(fake.files).filter(path => path.endsWith('opencode.json'))).toEqual([])
+})
+
+test('a run config file in the folder is refused', async () => {
+  const fake = paneFake()
+  const inner = fake.exec
+  fake.exec = argv => {
+    if (argv[0] === 'mkdir') fake.files[`${argv[argv.length - 1]}/opencode.json`] = '{}'
+
+    return inner(argv)
+  }
+  const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  expect(result.outcome).toBe('failed')
+  expect(result.why).toBe('unexpected config file')
+  expect(fake.spawns).toEqual([])
 })
 
 test('a quote in the home, id or model cannot break the pane command', async () => {
@@ -354,7 +377,7 @@ test('a quote in the home, id or model cannot break the pane command', async () 
 })
 
 test('changed run files void the answer', async () => {
-  for (const name of ['persona.md', 'item.json', 'opencode.json']) {
+  for (const name of ['persona.md', 'item.json']) {
     const fake = paneFake()
     fake.child = () =>
       (async function* () {

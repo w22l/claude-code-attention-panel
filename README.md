@@ -385,11 +385,11 @@ The pane shows why an item stayed with you, for example `kept for you: publish`.
 
 The mod runs the delegate itself:
 
-- It writes a run folder under `~/.claude/attention-panel/runs/` with the persona, the item and a policy file that denies every tool. Folders older than seven days are removed at session start.
-- It starts `opencode run --standalone` with that policy, in that folder, with the persona's model. The default is the local `ollama/qwen4:35b-a3b-nvfp4`. A persona may name another model, including a cloud one.
+- It writes a run folder under `~/.claude/attention-panel/runs/` with the persona and the item. Folders older than seven days are removed at session start.
+- It starts `opencode run --standalone` in that folder, with the persona's model and a config that denies every tool. The config goes to opencode inline in its environment, not as a file, and config files in the folder are ignored. The default is the local `ollama/qwen4:35b-a3b-nvfp4`. A persona may name another model, including a cloud one.
 - It reads the answer only from opencode's own output. The last line that is JSON with an `answer` counts. The answer must fit the item: an option exactly as written, a yes or no for a confirm, text of at most 2,000 characters, and reasoning of at most 600. Anything else goes to you.
 - If you use cmux, it opens a pane beside the chat that follows the run's progress. The pane only shows. Nothing is read back from it, and closing it does not change the answer. Without cmux there is no pane and the run goes on.
-- It checks the run files again after the run. If the persona, the item or the policy changed, the answer is thrown away.
+- It checks the run files again after the run. If the persona or the item changed, the answer is thrown away.
 
 An answer of `escalate`, a timeout, a bad answer, a non-zero exit or a failure to start sends the item to you with the reason.
 
