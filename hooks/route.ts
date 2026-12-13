@@ -29,6 +29,8 @@ export type RouterDeps = {
   shownOf: (item: ActionItem) => string
   // Writes the answer if the item still reads as `seen`; false when refused.
   answer: (id: string, seen: string, reply: Reply, by: By) => Promise<boolean>
+  // Called when the mode the pane shows has changed, so the status line follows it.
+  modeChanged: () => Promise<void>
 }
 
 type Job = { id: string; item: ActionItem; seen: string; fp: string; mode: Settings['mode'] }
@@ -79,6 +81,12 @@ let isElsewhere = false
 let running: string | undefined
 let reasons: Record<string, string> = {}
 let shown: Settings = DEFAULTS
+// The mode the status line was last told about, and who tells it.
+let told: Settings['mode'] = DEFAULTS.mode
+let onModeChange: (() => Promise<void>) | undefined
+
+// The mode as the pane shows it.
+export const shownMode = (): Settings['mode'] => shown.mode
 
 // A log write that fails must not stop a route or an answer.
 async function note($: EngineInterface, root: string, entry: Omit<LogEntry, 'at'>): Promise<void> {
@@ -119,6 +127,20 @@ async function mirror($: EngineInterface): Promise<void> {
     ...(running ? { running } : {}),
   }
   if (JSON.stringify(await read($, delegation)) !== JSON.stringify(next)) await update($, delegation, () => next)
+  if (told !== next.mode) {
+    told = next.mode
+    await onModeChange?.().catch(() => undefined)
+  }
+}
+
+// The owner takes a pause off (budget used up, or runs failed): the counts start again.
+// A missing opencode is not lifted this way; it needs opencode installed and the mode set again.
+export async function resume($: EngineInterface): Promise<void> {
+  if (pausedBy !== 'budget' && pausedBy !== 'failures') return
+  pausedBy = undefined
+  count = 0
+  failures = 0
+  await mirror($)
 }
 
 // Settings are read fresh before each change, so a change made elsewhere is kept.
@@ -351,6 +373,7 @@ export function startRouting($: EngineInterface, deps: RouterDeps): void {
     await sweepRuns($)
     await init($, deps).catch(() => undefined)
   })
+  onModeChange = deps.modeChanged
   beat = () => {
     chain = chain.then(async () => {
       isPassQueued = false

@@ -1,10 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ActionItem, AnswerSpec, AnswerType, Board, Draft, Drafts, Reply } from '../types'
+import type { ActionItem, AnswerSpec, AnswerType, Board, DelegationView, Draft, Drafts, Reply } from '../types'
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, formatOf, isEntry, readAnswer, text } from './format'
-import { isPlainName } from './personas'
-import { type By, type RouterDeps, kickRouting, startRouting } from './route'
+import { markOverturned } from './log'
+import { DEFAULTS, isPlainName, loadSettings, saveSettings } from './personas'
+import { type By, type RouterDeps, kickRouting, resume, shownMode, startRouting } from './route'
 
 const PANE = 'attention'
 const TITLE = 'Needs your attention'
@@ -68,6 +69,14 @@ const instruction = (file: string): string =>
 const board = atom({ plugin: 'attention-panel', key: 'board' } as const, { items: [] } as Board, {
   shape: 'board-6',
 })
+
+// What the router shows of delegation: the same atom as the router's own (a
+// read must name its atom in the file that reads it).
+const delegation = atom(
+  { plugin: 'attention-panel', key: 'delegation' } as const,
+  { mode: DEFAULTS.mode, persona: DEFAULTS.persona, count: 0, budget: DEFAULTS.budget, reasons: {} } as DelegationView,
+  { shape: 'delegation-1' },
+)
 
 // What the person has begun and not sent, by item id.
 const drafts = atom({ plugin: 'attention-panel', key: 'drafts' } as const, {} as Drafts, { shape: 'drafts-1' })
@@ -196,9 +205,18 @@ function openIds(text: string | undefined): Set<string> {
 // over on a reload, when the first read fills it without a toast.
 let known: Set<string> | undefined
 
+// The status line: what waits on the person, and the delegation mode when it is on.
+function statusOf(waiting: number): string | undefined {
+  const mode = shownMode()
+  const delegating = mode === 'off' ? '' : `delegation ${mode}`
+  if (waiting === 0) return delegating || undefined
+
+  return `${waiting} waiting on you${delegating && ` · ${delegating}`}`
+}
+
 function announce($: EngineInterface, state: Board): void {
   const open = state.items.filter(isOpen)
-  $.ui.status(open.length > 0 ? `${open.length} waiting on you` : undefined)
+  $.ui.status(statusOf(open.length))
   // A broken file says nothing about what is new. A missing one does: nothing
   // is known yet, so the first item Claude adds is announced.
   if (state.error === 'invalid') return
@@ -236,6 +254,9 @@ function routerDeps($: EngineInterface, file: string, isTelling: boolean): Route
     },
     shownOf,
     answer: (id, seen, reply, by) => inTurn(() => answer($, file, id, seen, reply, isTelling, by)),
+    modeChanged: async () => {
+      $.ui.status(statusOf((await read($, board)).items.filter(isOpen).length))
+    },
   }
 }
 
@@ -511,6 +532,39 @@ async function reopen($: EngineInterface, file: string, id: string): Promise<voi
   }
 }
 
+// A press on Overturn: the delegate's (or rule's) answer comes off, the item is
+// the owner's for good, and Claude is told to wait. The prompt is fixed words,
+// the item's id when it is a plain token, and the file: never the item's text.
+async function overturn($: EngineInterface, file: string, id: string): Promise<void> {
+  const changed = await change($, file, entries => {
+    const item = entryOf(entries, id)
+    if (!item || item.done) return GONE
+    const by = item.answeredBy
+    if (by !== 'rule' && !(typeof by === 'string' && by.startsWith('delegate:'))) return MOVED
+    for (const key of ANSWER_FIELDS) delete item[key]
+
+    return undefined
+  })
+  if ('error' in changed) {
+    await $.ui.toast(changed.isRefused ? changed.error : 'The action list could not be updated.')
+    await refresh($, file)
+
+    return
+  }
+  // The answer is off the item; a store that fails now must not undo that or hide it from Claude.
+  const root = await projectRoot($).catch(() => undefined)
+  if (root !== undefined) {
+    await loadSettings($, root)
+      .then(settings => (settings.ownerOnly.includes(id) ? undefined : saveSettings($, root, { ...settings, ownerOnly: [...settings.ownerOnly, id] })))
+      .catch(() => undefined)
+    await markOverturned($, root, id).catch(() => undefined)
+  }
+  const name = SAFE_ID.test(id) ? `"${id}"` : 'one item'
+  void $.prompt.submit({
+    text: `In the attention panel I overturned the delegate's answer to action item ${name}. Read the item in ${file}; wait for my answer before acting on it again.`,
+  })
+}
+
 async function addItem($: EngineInterface, file: string, input: Record<string, unknown>): Promise<{ result: string; isError?: true }> {
   const id = text(input.id)
   const title = text(input.title)
@@ -759,6 +813,7 @@ export const register: Register = (on, options) => {
     const now = await $.clock.now()
     const state = await read($, board)
     const begun = await read($, drafts)
+    const dv = await read($, delegation)
     const shown = ORDER.flatMap(group => state.items.filter(item => isOpen(item) && groupOf(item) === group))
     const done = state.items.filter(item => item.done).length
     // One number per open item, counted down the pane, so "item 3" names one thing.
@@ -881,19 +936,27 @@ export const register: Register = (on, options) => {
     // The line an answered item shows until Claude resolves it.
     const answered = (item: ActionItem) => {
       const format = formatOf(item)
+      // A delegate or a standing rule gave this answer, not the person.
+      const by = item.answeredBy
+      const isRule = by === 'rule'
+      const persona = by?.startsWith('delegate:') ? by.slice('delegate:'.length) : undefined
+      const isDelegated = isRule || persona !== undefined
+      const who = (mine: string, theirs: string) => (isDelegated ? theirs : mine)
       const said =
         item.note !== undefined
-          ? `You replied: ${item.note}`
+          ? `${who('You replied', 'Replied')}: ${item.note}`
           : item.selected !== undefined
-            ? `You chose: ${item.selected.join(', ')}`
+            ? `${who('You chose', 'Chose')}: ${item.selected.join(', ')}`
             : item.recommendation
-              ? `You ${item.response}: ${item.recommendation}`
-              : `You answered: ${(item.response === 'rejected' ? format.negative : format.positive) ?? item.response}`
+              ? `${who('You', 'Gave')} ${item.response}: ${item.recommendation}`
+              : `${who('You answered', 'Answered')}: ${(item.response === 'rejected' ? format.negative : format.positive) ?? item.response}`
 
       return (
         <Box flexDirection="column">
           <Text dimColor>{said}</Text>
-          <Box flexDirection="row">
+          {isDelegated && <Text>{isRule ? 'Answered by a standing rule' : `Answered by ${persona}`}</Text>}
+          {isDelegated && !isRule && item.reasoning && <Text dimColor>{item.reasoning}</Text>}
+          <Box flexDirection="row" gap={1}>
             <Button
               key={`change:${item.id}`}
               label="Change"
@@ -901,13 +964,50 @@ export const register: Register = (on, options) => {
                 void inTurn(() => reopen($, file, item.id))
               }}
             />
+            {isDelegated && (
+              <Button
+                key={`overturn:${item.id}`}
+                label="Overturn"
+                onPress={() => {
+                  void inTurn(() => overturn($, file, item.id))
+                }}
+              />
+            )}
           </Box>
         </Box>
       )
     }
 
+    const pauses: Record<NonNullable<typeof dv.pausedBy>, string> = {
+      budget: 'budget used up',
+      failures: '3 delegate runs failed in a row',
+      'no-opencode': 'opencode was not found',
+    }
+
     return (
       <Box flexDirection="column">
+        {dv.mode !== 'off' && (
+          <Box flexDirection="column" marginBottom={1}>
+            <Text dimColor>{`Delegation: ${dv.mode} · ${dv.persona} · ${dv.count}/${dv.budget}`}</Text>
+            {dv.isElsewhere && <Text dimColor>Delegation runs in another session</Text>}
+          </Box>
+        )}
+        {dv.pausedBy && (
+          <Box flexDirection="column" marginBottom={1}>
+            <Text color="warning">{`Delegation paused: ${pauses[dv.pausedBy]}`}</Text>
+            {(dv.pausedBy === 'budget' || dv.pausedBy === 'failures') && (
+              <Box flexDirection="row">
+                <Button
+                  key="resume"
+                  label="Resume"
+                  onPress={() => {
+                    void resume($)
+                  }}
+                />
+              </Box>
+            )}
+          </Box>
+        )}
         {state.isUncaptured && (
           <Box flexDirection="column" marginBottom={1}>
             <Text color="warning">Claude asked you for something that is not in this list.</Text>
@@ -973,6 +1073,7 @@ export const register: Register = (on, options) => {
                     {item.detail && line(item.detail, { dimColor: true })}
                     {item.path && <Text dimColor>{item.path}</Text>}
                     {item.recommendation && !item.response && line(`Claude recommends: ${item.recommendation}`, { color: 'claude' })}
+                    {isFirst(item) && !item.response && dv.mode !== 'off' && dv.reasons[item.id] && <Text dimColor>{dv.reasons[item.id]}</Text>}
                     {isFirst(item) && (item.response ? answered(item) : controls(item))}
                   </Box>
                 </Box>
