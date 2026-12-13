@@ -599,3 +599,21 @@ test('G5: a second start whose list cannot be read judges nothing open then', as
   expect(world.classified.length).toBe(0)
   expect(settingsOf(world).backlog).toEqual(['pick-db'])
 })
+
+test('G9: a budget raised while a delegate runs is the one its answer is counted against', async ($, on) => {
+  const { world, finish } = delegating($, on, { isPane: true, settings: { budget: 1 } })
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  expect((await view($)).running).toBe('pick-db')
+
+  world.store[`settings:${ROOT}`] = { ...settingsOf(world), budget: 5 }
+  finish(0, json('Postgres'))
+  await world.clock.advance(2000)
+  expect(saved(world)[0]?.answeredBy).toBe('delegate:generalist')
+  expect((await view($)).pausedBy).toBeUndefined()
+
+  await add($, world, { ...DB, id: 'pick-queue', title: 'Which queue library for the jobs?' })
+  await world.clock.advance(5000)
+  expect((await view($)).running).toBe('pick-queue')
+})

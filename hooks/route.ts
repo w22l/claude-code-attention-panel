@@ -382,7 +382,9 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
   if (result.outcome === 'answered' && result.reply) {
     const reasoning = result.reasoning ?? ''
     // Settings changed during the run (mode off or another mode, or the item made the owner's): nothing is written.
-    const after = stopOf(await loadSettings($, root), job)
+    // The budget too is the owner's as it is now, not as it was when the run began.
+    const fresh = await loadSettings($, root)
+    const after = stopOf(fresh, job)
     if (after !== undefined && after !== 'kept for you: delegation runs in another session') {
       await keep($, root, job, after)
       await note($, root, { ...base, outcome: 'invalid', why: after, reasoning })
@@ -393,7 +395,7 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
     if (isWritten) {
       count += 1
       failures = 0
-      if (count >= settings.budget) pausedBy = 'budget'
+      if (count >= fresh.budget) pausedBy = 'budget'
       await note($, root, { ...base, outcome: 'answered', answer: result.reply, reasoning })
 
       return
