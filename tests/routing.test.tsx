@@ -643,3 +643,26 @@ test('G10: a run that throws is counted and logged as failed', async ($, on) => 
   expect(state.pausedBy).toBe('failures')
   expect(state.reasons.q4).toBe('kept for you: delegation paused')
 })
+
+test('G7: an escalation of wording since changed does not make the item the owner\'s', async ($, on) => {
+  const { world, calls, finish } = delegating($, on, { isPane: true })
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  const splits = () => argvs(calls, 'cmux').filter(argv => argv[1] === 'new-split').length
+  expect(splits()).toBe(1)
+
+  await add($, world, { ...DB, title: 'Which database for the session store?' })
+  await world.clock.advance(5000)
+  finish(0, json('escalate', 'Not enough facts.'))
+  await world.clock.advance(2000)
+  expect(settingsOf(world).ownerOnly).toEqual([])
+  expect((await view($)).escalations).toBeUndefined()
+
+  // The new wording gets a run of its own.
+  await world.clock.advance(5000)
+  expect(splits()).toBe(2)
+  finish(1, json('Redis'))
+  await world.clock.advance(2000)
+  expect(saved(world)[0]?.selected).toEqual(['Redis'])
+})

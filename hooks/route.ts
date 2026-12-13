@@ -310,7 +310,8 @@ async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
 }
 
 // An item the delegate did not answer goes back to the owner, with the reason.
-async function keep($: EngineInterface, root: string, job: Job, reason: string): Promise<void> {
+// Resolves to whether the run's wording was still the item's.
+async function keep($: EngineInterface, root: string, job: Job, reason: string): Promise<boolean> {
   let isCurrent = true
   await editVerdicts($, root, verdicts => {
     // A run for wording that has since changed says nothing about the new wording.
@@ -320,6 +321,8 @@ async function keep($: EngineInterface, root: string, job: Job, reason: string):
     return isCurrent
   }).catch(() => undefined)
   if (isCurrent) reasons[job.id] = reason
+
+  return isCurrent
 }
 
 // The same categories, in any order.
@@ -407,19 +410,21 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
     return
   }
   const outcome = result.outcome === 'answered' ? 'failed' : result.outcome
-  if (outcome === 'escalated') {
-    failures = 0
-    await changeSettings($, root, s => ({ ...s, ownerOnly: s.ownerOnly.includes(job.id) ? s.ownerOnly : [...s.ownerOnly, job.id] })).catch(() => undefined)
-  } else {
+  if (outcome === 'escalated') failures = 0
+  else {
     failures += 1
     if (result.isOpencodeMissing) {
       pausedBy = 'no-opencode'
       await changeSettings($, root, s => ({ ...s, mode: 'off' })).catch(() => undefined)
     } else if (failures >= MAX_FAILURES) pausedBy = 'failures'
   }
-  await keep($, root, job, `kept for you: delegate ${outcome}`)
-  if (outcome === 'escalated' && result.reasoning) escalations[job.id] = clip(result.reasoning, REASONING_CLIP) ?? ''
-  else delete escalations[job.id]
+  const isCurrent = await keep($, root, job, `kept for you: delegate ${outcome}`)
+  // An escalation of wording since changed says nothing about the new wording.
+  if (outcome === 'escalated' && isCurrent) {
+    await changeSettings($, root, s => ({ ...s, ownerOnly: s.ownerOnly.includes(job.id) ? s.ownerOnly : [...s.ownerOnly, job.id] })).catch(() => undefined)
+    if (result.reasoning) escalations[job.id] = clip(result.reasoning, REASONING_CLIP) ?? ''
+    else delete escalations[job.id]
+  } else if (isCurrent) delete escalations[job.id]
   await note($, root, {
     ...base,
     outcome,
