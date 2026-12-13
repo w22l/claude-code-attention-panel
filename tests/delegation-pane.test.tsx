@@ -276,3 +276,28 @@ test('overturn still reopens the item when it cannot be kept for the owner, and 
   expect(world.prompts.at(-1)).toContain('overturned')
   await ui.unmount()
 })
+
+test('with delegation on, the owner answers are logged too', async ($, on) => {
+  const world = delegating(on)
+  await $.session.start(START)
+  await add($, world, { id: 'ship', kind: 'decision', title: 'Deploy the staging build now?', answer_type: 'confirm' })
+  await world.clock.advance(5000)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'yes:ship' })
+
+  expect(saved(world)[0]?.response).toBe('accepted')
+  expect(logOf(world).at(-1)).toMatchObject({ id: 'ship', title: 'Deploy the staging build now?', route: 'answered-by-owner', answer: { response: 'accepted' } })
+  await ui.unmount()
+})
+
+test('with delegation off, an owner answer writes no log', async ($, on) => {
+  const world = delegating(on, { settings: { mode: 'off' }, initial: list({ id: 'a', kind: 'decision', title: 'Pick', answer: { type: 'confirm' } }) })
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'yes:a' })
+
+  expect(saved(world)[0]?.response).toBe('accepted')
+  expect(world.store[`log:${ROOT}`]).toBeUndefined()
+  await ui.unmount()
+})

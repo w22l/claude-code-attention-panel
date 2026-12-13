@@ -5,7 +5,7 @@ import type { ActionItem, AnswerSpec, AnswerType, Board, DelegationView, Draft, 
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, formatOf, isEntry, readAnswer, text } from './format'
 import { markOverturned } from './log'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
-import { type By, type RouterDeps, changeDelegation, kickRouting, resume, shownMode, startRouting } from './route'
+import { type By, type RouterDeps, changeDelegation, kickRouting, note, resume, shownMode, startRouting } from './route'
 import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
 
 const PANE = 'attention'
@@ -501,12 +501,14 @@ async function answer(
   by?: By,
 ): Promise<boolean> {
   let hasRecommendation = false
+  let title = ''
   const changed = await change($, file, entries => {
     const item = entryOf(entries, id)
     // Judged as the pane reads it, so a field of the wrong type counts for nothing here too.
     const view = item && clean(item)
     if (!item || !view || view.done || view.response) return GONE
     if (shownOf(view) !== seen) return MOVED
+    title = view.title
     const format = formatOf(view)
     // A step only the owner can take is never done in their name.
     if (by && format.isClosing) return MOVED
@@ -562,6 +564,12 @@ async function answer(
     await refresh($, file)
 
     return false
+  }
+  // With delegation on, the decision log holds the owner's answers too. Clipped
+  // there; a log that fails does not undo the answer.
+  if (shownMode() !== 'off') {
+    const root = await projectRoot($).catch(() => undefined)
+    if (root !== undefined) await note($, root, { id, title, route: 'answered-by-owner', answer: reply })
   }
   const word = 'response' in reply ? reply.response : 'answered'
   await $.ui.toast(hasRecommendation && 'response' in reply ? `Recommendation ${word}.` : 'Answer saved.')
