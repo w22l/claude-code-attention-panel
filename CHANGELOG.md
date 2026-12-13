@@ -16,7 +16,7 @@ Delegated answers. A separate AI agent, under a persona you choose, can answer r
 - A guard that refuses Claude's file tools and shell commands naming the delegation files. It is a guard against mistakes, not a sandbox: Claude runs as your user, so a deliberate attempt is not prevented. On opencode 2.5.1 the policy does not block its "Code Mode" tool. Cloud models send the item text to the provider. One session per project delegates.
 - The mod is now several files in `hooks/` instead of one.
 - Live-test fixes: the run config now declares an `ollama/` model for standalone opencode (which does not find local models itself), the progress pane is closed by its full `surface:<n>` ref, and the default time limit is 600 s (a cold model took 263 s).
-- 254 tests in all; every 0.5.0 and 0.5.1 test still passes.
+- 255 tests in all; every 0.5.0 and 0.5.1 test still passes.
 
 ## 0.5.1
 

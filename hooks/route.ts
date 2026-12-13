@@ -180,12 +180,14 @@ async function renew($: EngineInterface, root: string, me: string, now: number):
   }).catch(() => undefined)
 }
 
-// A job this session will not run after all: the pending verdict is let go, so the
-// session that holds the lock routes the item at once.
+// A job this session will not run after all: its own pending verdict is let go, so
+// the session that holds the lock routes the item at once. A hold another session
+// has taken since is left as it is.
 async function release($: EngineInterface, root: string, job: Job): Promise<void> {
+  const me = await $.session.id()
   await editVerdicts($, root, verdicts => {
     const one = verdicts[job.id]
-    if (one?.fp !== job.fp || one.isPending !== true) return false
+    if (one?.fp !== job.fp || one.isPending !== true || one.holder !== me) return false
     verdicts[job.id] = { fp: one.fp, verdict: one.verdict, isPending: true }
 
     return true

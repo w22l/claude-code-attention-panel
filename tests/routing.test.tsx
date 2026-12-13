@@ -807,3 +807,23 @@ test('I2: an item pending under a session still alive is not run again here, unt
   expect(saved(world)[0]?.answeredBy).toBe('delegate:generalist')
   expect(argvs(calls, 'opencode').length).toBe(1)
 })
+
+test('I2: a job stopped because the lock moved does not drop the hold of the session that took the item', async ($, on) => {
+  const { world, finish } = delegating($, on, { isPane: true })
+  await $.session.start(START)
+  await add($, world, DB)
+  await add($, world, { ...DB, id: 'pick-queue', title: 'Which queue library for the jobs?' })
+  await world.clock.advance(5000)
+  expect((await view($)).running).toBe('pick-db')
+
+  // s2 takes the lock and judges pick-queue again for itself.
+  type Stored = Record<string, { holder?: string; at?: number }>
+  const verdicts = world.store[`verdicts:${ROOT}`] as Stored
+  world.store[`verdicts:${ROOT}`] = { ...verdicts, 'pick-queue': { ...verdicts['pick-queue'], holder: 's2', at: world.clock.now() } }
+  world.store[`lock:${ROOT}`] = { session: 's2', at: world.clock.now() }
+  await world.clock.advance(5000)
+  finish(0, json('Postgres'))
+  await world.clock.advance(2000)
+
+  expect((world.store[`verdicts:${ROOT}`] as Stored)['pick-queue']?.holder).toBe('s2')
+})
