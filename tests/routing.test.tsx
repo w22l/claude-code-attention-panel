@@ -547,3 +547,33 @@ test('a category reserved while a delegate runs keeps its answer off the item', 
   expect(saved(world)[1]?.response).toBeUndefined()
   expect((await view($)).reasons['pick-queue']).toBe('kept for you: delegation settings changed')
 })
+
+type Drawn = { text?: string; props?: { dimColor?: unknown } }
+const dimOf = async (ui: { findAll: (q: { type: 'Text'; text: string }) => Promise<unknown[]> }, text: string) =>
+  ((await ui.findAll({ type: 'Text', text })) as Drawn[]).find(one => one.text === text)?.props?.dimColor
+
+test('the item a delegate is answering says so', async ($, on) => {
+  const { world, finish } = delegating($, on, { isPane: true })
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  const ui = await $.ui.mount(PANE)
+
+  expect(await dimOf(ui, 'delegate answering…')).toBe(true)
+  finish(0, json('Postgres'))
+  await world.clock.advance(2000)
+  expect(await ui.find({ type: 'Text', text: 'delegate answering…' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('an escalated item shows the reasoning of the delegate under the reason', async ($, on) => {
+  const { world } = delegating($, on, { reply: () => ran(json('escalate', 'Not enough facts to pick a database.')) })
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  const ui = await $.ui.mount(PANE)
+
+  expect(await dimOf(ui, 'kept for you: delegate escalated')).toBe(true)
+  expect(await dimOf(ui, 'Not enough facts to pick a database.')).toBe(true)
+  await ui.unmount()
+})

@@ -85,6 +85,9 @@ let pausedBy: DelegationView['pausedBy']
 let isElsewhere = false
 let running: string | undefined
 let reasons: Record<string, string> = {}
+// Why the delegate escalated an item, shown under its reason while that reason stands.
+let escalations: Record<string, string> = {}
+const ESCALATED = 'kept for you: delegate escalated'
 let shown: Settings = DEFAULTS
 // The mode the status line was last told about, and who tells it.
 let told: Settings['mode'] = DEFAULTS.mode
@@ -125,12 +128,14 @@ function editVerdicts($: EngineInterface, root: string, edit: (v: Verdicts) => b
 }
 
 async function mirror($: EngineInterface): Promise<void> {
+  const escalated = Object.entries(escalations).filter(([id]) => reasons[id] === ESCALATED)
   const next: DelegationView = {
     mode: shown.mode,
     persona: shown.persona,
     count,
     budget: shown.budget,
     reasons: { ...reasons },
+    ...(escalated.length > 0 ? { escalations: Object.fromEntries(escalated) } : {}),
     ...(pausedBy ? { pausedBy } : {}),
     ...(isElsewhere ? { isElsewhere } : {}),
     ...(running ? { running } : {}),
@@ -260,6 +265,7 @@ async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
   // A list that is missing or broken says nothing about what is closed: nothing is pruned then.
   if (await deps.isListRead()) {
     reasons = Object.fromEntries(Object.entries(reasons).filter(([id]) => openIds.has(id)))
+    escalations = Object.fromEntries(Object.entries(escalations).filter(([id]) => openIds.has(id)))
     // A verdict goes when its item is no longer open; an answered item keeps it, so Change does not route it again.
     await editVerdicts($, root, verdicts => {
       const gone = Object.keys(verdicts).filter(id => !openIds.has(id))
@@ -410,6 +416,8 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
     } else if (failures >= MAX_FAILURES) pausedBy = 'failures'
   }
   await keep($, root, job, `kept for you: delegate ${outcome}`)
+  if (outcome === 'escalated' && result.reasoning) escalations[job.id] = clip(result.reasoning, REASONING_CLIP) ?? ''
+  else delete escalations[job.id]
   await note($, root, {
     ...base,
     outcome,
@@ -450,6 +458,7 @@ export function startRouting($: EngineInterface, deps: RouterDeps): void {
   pausedBy = undefined
   queue.length = 0
   reasons = {}
+  escalations = {}
   chain = chain.then(async () => {
     await sweepRuns($)
     // Best effort: a store that fails here must not keep routing from starting.

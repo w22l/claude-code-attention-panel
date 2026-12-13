@@ -107,6 +107,7 @@ export type DelegationView = {
   isElsewhere?: boolean // another session holds the lock
   running?: string // item id being answered
   reasons: Record<string, string> // item id -> "kept for you: publish"
+  escalations?: Record<string, string> // item id -> the delegate's reasoning for escalating it, clipped
 }
 // The guided setup's step and what the owner has entered so far; null when setup is closed.
 export type SetupView = { step: 1 | 2 | 3 | 4 | 5 | 6; draft: Record<string, string> } | null

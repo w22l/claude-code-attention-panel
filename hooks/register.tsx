@@ -1235,7 +1235,11 @@ export const register: Register = (on, options) => {
                     {item.detail && line(item.detail, { dimColor: true })}
                     {item.path && <Text dimColor>{item.path}</Text>}
                     {item.recommendation && !item.response && line(`Claude recommends: ${item.recommendation}`, { color: 'claude' })}
+                    {isFirst(item) && !item.response && dv.running === item.id && <Text dimColor>delegate answering…</Text>}
                     {isFirst(item) && !item.response && dv.mode !== 'off' && dv.reasons[item.id] && <Text dimColor>{dv.reasons[item.id]}</Text>}
+                    {isFirst(item) && !item.response && dv.mode !== 'off' && dv.reasons[item.id] && dv.escalations?.[item.id] && (
+                      <Text dimColor>{dv.escalations[item.id]}</Text>
+                    )}
                     {isFirst(item) && (item.response ? answered(item) : controls(item))}
                   </Box>
                 </Box>
