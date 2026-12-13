@@ -333,7 +333,7 @@ Off by default. When on, the mod can hand routine items to a separate AI agent, 
 
 ### Modes
 
-Set the mode with `/attention mode off|partial|full`, or in `/attention setup`. Only you can: the command works from your own prompt (the composer, Remote Control or a Slack ping) and is refused from scripts, the SDK or another session. The mod gives Claude no tool that changes the mode. See the limits below for the one gap.
+Set the mode with `/attention mode off|partial|full`, or in `/attention setup`. Only you can: the command works from your own prompt (the composer, Remote Control or a Slack ping) and is refused from scripts, the SDK or another session. The mod gives Claude no tool that changes the mode. See the limits below for the gaps.
 
 | Mode | Comes to you | Goes to the delegate |
 |---|---|---|
@@ -405,7 +405,8 @@ Setup needs fields and lists, which the mobile app does not draw. There, run set
 
 - The header shows `Delegation: mode · persona · count/budget`, and the status line shows the mode.
 - A delegated answer says `Answered by <persona>`, shows the reasoning, and has an **Overturn** button beside **Change**. Overturn takes the answer off, makes the item yours for good, and tells Claude to wait for your answer.
-- An item kept for you shows `kept for you: <reason>`.
+- An item kept for you shows `kept for you: <reason>`. When the delegate escalated it, its reasoning is shown dimmed beneath.
+- The item a delegate is answering now shows `delegate answering…`.
 - When delegation is paused the header shows a band with the reason and, for a budget or failures pause, **Resume**.
 - In a session that is not the one delegating, the header says so.
 
@@ -417,7 +418,7 @@ Rules apply only while delegation is on, and only to an item the gate would have
 
 ### The log
 
-`/attention log` shows the latest entries in the pane. Setup exports the whole log as JSON Lines to a path you give. An entry holds the time, the item's id and title, who answered (a rule, a delegate, or the item went to you), the rule hits, the classifier's label, the persona, the model, the answer, the reasoning, how long it took, and whether it was overturned. The newest 1,000 entries are kept.
+`/attention log` shows the latest entries in the pane. Setup exports the whole log as JSON Lines to a path you give. An entry holds the time, the item's id and title, who answered (a rule, a delegate, you, or the item went to you), the rule hits, the classifier's label, the persona, the model, the answer, the reasoning, how long it took, and whether it was overturned. Your own answers are logged while delegation is on. Titles and reasons are clipped to 200 characters, a typed answer to 500 and reasoning to 600. Each project keeps its newest 1,000 entries, and no more than 256 KB of them. At session start the log, verdicts and lock of any other project untouched for 30 days are dropped; its settings stay.
 
 ### What Claude is told
 
@@ -426,12 +427,13 @@ Claude is always told about a delegate's or a rule's answer, in fixed words with
 ### Limits to know about
 
 - The guard on the delegation files is a guard against mistakes, not a sandbox. The mod refuses Claude's file tools and shell commands that name `~/.claude/attention-panel/`, but Claude runs as your user account. A deliberate attempt, for example replacing the opencode program, is not prevented. Only an OS sandbox or a separate account does that.
-- The run files are re-checked after each run, and a change voids the answer. That catches an edit the guard missed. It does not catch a replaced opencode.
+- The run files are re-checked after each run, and a change voids the answer. That catches an edit the guard missed. It does not catch an edit put back before the run ends, nor a replaced opencode.
 - On opencode 2.5.1 the policy does not block its "Code Mode" tool. In review it ran without file, shell, web or MCP access, but the policy alone does not stop it.
 - A cloud model sends the item's text, with the persona, to its provider. The local default stays on your machine. The classifier is a Claude (haiku) call and sends nothing the session does not already hold.
-- Only one session per project delegates. It holds a lock in the mod's store, renewed every 5 seconds and taken over after 30 seconds of silence. Other sessions show the items, take your answers, and say that delegation runs elsewhere.
+- Only one session per project delegates. It holds a lock in the mod's store, renewed once per routing pass (about every 5 seconds) and taken over after 30 seconds of silence. Other sessions show the items, take your answers, and say that delegation runs elsewhere.
 - The policy denies every tool, so delegates are meant to answer from the item alone. See the Code Mode limit above.
-- The mode, personas, standing rules, owner-only ids, the log and the lock live in the mod's store: a JSON file Claude Code keeps for the plugin under your Claude Code configuration folder. Its path is not exposed to the mod, and the guard does not cover it. The mod gives Claude no tool that changes these, but Claude's ordinary file tools could edit that file (for example a persona's instructions, or the mode). The guard covers only the run folders.
+- The mode, personas, standing rules, owner-only ids, the log and the lock live in the mod's store: a JSON file Claude Code keeps for the plugin under your Claude Code configuration folder. The guard covers `~/.claude/attention-panel/`, and the mod cannot name the store's path, so the guard does not cover it. The mod gives Claude no tool that changes these, but Claude's ordinary file tools could edit that file (for example a persona's instructions, or the mode).
+- Claude writes the list file, so it could write an answer onto an item itself, even one marked `answeredBy: "delegate:…"`. Preventing that is out of scope: such an answer is drawn as the delegate's, labelled, and can be overturned like one.
 
 ### Requirements for delegation
 
@@ -461,7 +463,7 @@ Claude is always told about a delegate's or a rule's answer, in fixed words with
 
 ## What the mod touches
 
-- With delegation off, it reads one file: the action list, every five seconds and at the start and end of each turn. A file that has not changed costs that one read and nothing more.
+- With delegation off, it reads one file: the action list, every five seconds and at the start and end of each turn. A file that has not changed costs that one read and nothing more. It also reads its own settings in the mod's store, and the tool guard checks each tool call Claude makes.
 - With delegation off, it writes to that same file in two cases, and touches no other file:
   - when you answer an item in the pane: it sets `response`, `respondedAt` and, as the answer has them, `selected` or `note` on the one item (and `done` for a press on Done or Reviewed); a press on Change removes them again;
   - when Claude calls `attention_add` or `attention_resolve`: it adds, updates or marks done the one item named. Every other entry, and every field it does not know, is written back unchanged. These two tools run without a permission prompt: the mod answers them itself, and the one list file is all they can change. Changes to the file take turns, so two of them at once cannot overwrite each other.
@@ -470,7 +472,7 @@ Claude is always told about a delegate's or a rule's answer, in fixed words with
 - It submits a prompt to Claude in two cases (three with *Ask Claude automatically* on): when you answer an item in the pane, and when you press **Ask Claude to list it**. With delegation on there are more: when a delegate or a standing rule answers an item, and when you press **Overturn**. Those prompts are fixed words too; see [Delegated answers](#delegated-answers). Each prompt is fixed text plus, for an answer, the item's `id` and one of the words `accepted`, `rejected` or `answered`. No title, detail, recommendation or option is ever included, and neither is what you typed in a field: Claude reads the answer from the file. So nothing written in the file or by Claude is passed back to Claude as if you had typed it.
 - It sets one status line entry and raises a toast when a new item appears. The toast shows the item's title.
 - It runs one command, `git rev-parse --git-common-dir`, in the project root, once per session, to find the main checkout. With delegation on it also runs `opencode`, `cmux`, `ollama list` (in setup) and a few file commands, as described under Delegated answers.
-- With delegation on it also writes delegate and rule answers onto items in the list; writes the run files and `progress.log` under `~/.claude/attention-panel/runs/`; writes a log export to a path you give; removes run folders older than 7 days; and runs `opencode`, `tee`, `cmux` and `ollama list`. It keeps the mode, personas, standing rules and decision log in the mod's own store, not in the project.
+- With delegation on it also writes delegate and rule answers onto items in the list; writes the run files and `progress.log` under `~/.claude/attention-panel/runs/`; writes a log export to a path you give; logs your own answers; removes run folders older than 7 days, and the log, verdicts and lock of projects untouched for 30 days; and runs `opencode`, `tee`, `cmux` and `ollama list`. It keeps the mode, personas, standing rules and decision log in the mod's own store, not in the project.
 - It makes no network requests itself. With delegation on, a delegate's model may: see [Delegated answers](#delegated-answers).
 - It keeps what you have begun and not sent (ticks, an open reply field) in the session's memory, not in the file.
 - It registers one command (`/attention`), one pane and two tools.
