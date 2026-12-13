@@ -275,6 +275,7 @@ function setupDeps($: EngineInterface, file: string, isTelling: boolean): SetupD
 // text) cannot change the mode.
 const OWNER_ORIGINS = ['composer', 'bridge', 'slack-ping']
 const MODES = ['off', 'partial', 'full'] as const
+const SETTINGS_UNSAVED = 'Delegation settings could not be saved.'
 
 // Every read of the list ends with a routing pass, which runs on its own and
 // is never waited for here.
@@ -888,9 +889,13 @@ export const register: Register = (on, options) => {
       const mode = MODES.find(m => m === rest[0])
       if (rest.length !== 1 || mode === undefined) return { text: 'Use /attention mode off, partial or full.' }
       if (!OWNER_ORIGINS.includes(e.origin.kind)) return { text: 'Only you can change the delegation mode: type /attention mode in the prompt.' }
-      const why = await changeDelegation($, routerDeps($, file, isTelling), s => ({ ...s, mode }))
+      try {
+        const why = await changeDelegation($, routerDeps($, file, isTelling), s => ({ ...s, mode }))
 
-      return { text: why ?? `Delegation is now ${mode}.` }
+        return { text: why ?? `Delegation is now ${mode}.` }
+      } catch {
+        return { text: SETTINGS_UNSAVED }
+      }
     }
     if (verb === 'log' || verb === 'setup') {
       if (verb === 'log') await openLog($)

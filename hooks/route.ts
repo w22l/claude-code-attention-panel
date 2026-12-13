@@ -5,7 +5,7 @@ import type { ActionItem, DelegationView, LogEntry, Persona, Reply, Settings, St
 import { runDelegate, sweepRuns } from './delegate'
 import { formatOf } from './format'
 import { fingerprint, judge } from './gate'
-import { appendLog } from './log'
+import { appendLog, forgetStale } from './log'
 import { claimLock, DEFAULTS, editSettings, loadPersonas, loadSettings } from './personas'
 
 // What the pane shows of delegation in this session.
@@ -37,9 +37,12 @@ type Job = { id: string; item: ActionItem; seen: string; fp: string; mode: Setti
 type Verdicts = Record<string, { fp: string; verdict: Verdict }>
 
 const MAX_FAILURES = 3
-// Log entries carry at most this much of an item's title and of a reason.
+// Log entries carry at most this much of an item's title and of a reason, of a
+// typed answer and of the reasoning: the store is shared by every project.
 const CLIP = 200
-const clip = (value: string | undefined): string | undefined => (value === undefined ? undefined : value.slice(0, CLIP))
+const NOTE_CLIP = 500
+const REASONING_CLIP = 600
+const clip = (value: string | undefined, most = CLIP): string | undefined => (value === undefined ? undefined : value.slice(0, most))
 const owner = (reason: string): Verdict => ({ route: 'owner', reason, hits: [] })
 const verdictsKey = (root: string) => `verdicts:${root}`
 
@@ -88,13 +91,17 @@ let onModeChange: (() => Promise<void>) | undefined
 // The mode as the pane shows it.
 export const shownMode = (): Settings['mode'] => shown.mode
 
-// A log write that fails must not stop a route or an answer.
-async function note($: EngineInterface, root: string, entry: Omit<LogEntry, 'at'>): Promise<void> {
+// A log write that fails must not stop a route or an answer. The entry is a new
+// object: the answer may be a standing rule's own, which is not changed.
+export async function note($: EngineInterface, root: string, entry: Omit<LogEntry, 'at'>): Promise<void> {
+  const answer = entry.answer
   const clipped = {
     ...entry,
     title: clip(entry.title) ?? '',
     ...(entry.reason === undefined ? {} : { reason: clip(entry.reason) }),
     ...(entry.why === undefined ? {} : { why: clip(entry.why) }),
+    ...(entry.reasoning === undefined ? {} : { reasoning: clip(entry.reasoning, REASONING_CLIP) }),
+    ...(answer !== undefined && 'note' in answer ? { answer: { note: answer.note.slice(0, NOTE_CLIP) } } : {}),
   }
   await appendLog($, root, clipped).catch(() => undefined)
 }
@@ -428,6 +435,11 @@ async function pump($: EngineInterface, deps: RouterDeps): Promise<void> {
 export function startRouting($: EngineInterface, deps: RouterDeps): void {
   chain = chain.then(async () => {
     await sweepRuns($)
+    // Best effort: a store that fails here must not keep routing from starting.
+    await deps
+      .root()
+      .then(async root => forgetStale($, root, await $.clock.now()))
+      .catch(() => undefined)
     await init($, deps).catch(() => undefined)
   })
   onModeChange = deps.modeChanged

@@ -446,3 +446,30 @@ test('an escalation saved while the owner turns delegation off keeps both', asyn
   expect(settingsOf(world).mode).toBe('off')
   expect(settingsOf(world).ownerOnly).toEqual(['pick-db'])
 })
+
+test('the log keeps at most 500 characters of a typed answer and 600 of reasoning', async ($, on) => {
+  const typed = 'n'.repeat(1500)
+  const { world } = delegating($, on, { reply: () => ran(json(typed, 'r'.repeat(600))) })
+  await $.session.start(START)
+  await add($, world, { id: 'words', kind: 'decision', title: 'What should the helper be called?', answer_type: 'text' })
+  await world.clock.advance(5000)
+
+  expect(saved(world)[0]?.note).toBe(typed)
+  const entry = logOf(world).at(-1)
+  expect(entry?.outcome).toBe('answered')
+  expect(entry?.answer).toEqual({ note: 'n'.repeat(500) })
+  expect(entry?.reasoning?.length).toBe(600)
+})
+
+test('at the start, the log, verdicts and lock of a project untouched for 30 days go', async ($, on) => {
+  const { world } = delegating($, on)
+  const old = NOW - 31 * 24 * 60 * 60 * 1000
+  world.store['lock:/gone'] = { session: 's9', at: old }
+  world.store['log:/gone'] = [{ at: new Date(old).toISOString(), id: 'a', title: 't', route: 'owner' }]
+  world.store['verdicts:/gone'] = {}
+  world.store['settings:/gone'] = { mode: 'full' }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+
+  expect(Object.keys(world.store).filter(k => k.endsWith(':/gone'))).toEqual(['settings:/gone'])
+})

@@ -294,7 +294,7 @@ async function onSave($: EngineInterface, deps: SetupDeps): Promise<void> {
     await update($, setup, () => null)
     await $.ui.toast('Delegation settings saved.')
   } catch {
-    await refuse($, 'The settings could not be saved.').catch(() => undefined)
+    await refuse($, 'Delegation settings could not be saved.').catch(() => undefined)
   }
 }
 

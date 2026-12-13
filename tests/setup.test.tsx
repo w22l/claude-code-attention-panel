@@ -464,3 +464,27 @@ test('a save the settings refuse writes no persona either', async ($, on) => {
   expect(await stepOf(ui)).toBe('Setup, step 6 of 6: summary')
   await ui.unmount()
 })
+
+test('a store that fails is named to the owner, from the command and from Save', async ($, on) => {
+  const world = world0($, on, { settings: { mode: 'partial' } })
+  await $.session.start(START)
+  await world.clock.settle()
+  world.store = new Proxy(world.store, {
+    set(target, key, value) {
+      if (key === `settings:${ROOT}`) throw new Error('store unavailable')
+      target[key as string] = value
+
+      return true
+    },
+  })
+  const said = await $.command.run(mode('mode off'))
+  expect(said.text).toBe('Delegation settings could not be saved.')
+  expect(settingsOf(world).mode).toBe('partial')
+
+  const { ui } = await openSetup($, world)
+  for (let i = 0; i < 4; i++) await next(ui, world)
+  expect(await stepOf(ui)).toBe('Setup, step 6 of 6: summary')
+  await next(ui, world, 'setup-save')
+  expect(await ui.find({ type: 'Text', text: 'Delegation settings could not be saved.' })).toBeDefined()
+  await ui.unmount()
+})
