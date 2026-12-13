@@ -29,6 +29,7 @@ export function fakeEngine(
     reply,
     calls: [] as ClassifyCall[],
     store: opts.store ?? fakeStore(),
+    written: [] as { path: string; text: string }[],
     engine: undefined as unknown as EngineInterface,
   }
   const model = {
@@ -39,8 +40,13 @@ export function fakeEngine(
       return fake.reply
     },
   }
+  const fs = {
+    write: async (path: string, text: string) => {
+      fake.written.push({ path, text })
+    },
+  }
   const session = { id: async () => opts.sessionId ?? 's1' }
-  fake.engine = { model, store: fake.store, session } as unknown as EngineInterface
+  fake.engine = { model, store: fake.store, session, fs } as unknown as EngineInterface
 
   return fake
 }
