@@ -501,3 +501,27 @@ test('a list that is missing for a while prunes no verdict', async ($, on) => {
   expect(saved(world)[0]?.response).toBeUndefined()
   await ui.unmount()
 })
+
+test('a second start of the session starts the counts again and keeps one timer', async ($, on) => {
+  const { world } = delegating($, on, { reply: () => ran('', 1, 'model crashed') })
+  await $.session.start(START)
+  await add($, world, { id: 'ship', kind: 'decision', title: 'Deploy the staging build now?', answer_type: 'confirm' })
+  for (let n = 1; n <= 3; n++) {
+    await add($, world, { ...DB, id: `q${n}` })
+    await world.clock.advance(1000)
+  }
+  expect((await view($)).pausedBy).toBe('failures')
+  expect((await view($)).reasons.ship).toBe('kept for you: publish')
+
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  const state = await view($)
+  expect(state.pausedBy).toBeUndefined()
+  expect(state.count).toBe(0)
+  expect(state.reasons).toEqual({})
+
+  // One read of the list per five seconds, not one per start.
+  world.reads = 0
+  await world.clock.advance(5000)
+  expect(world.reads).toBe(1)
+})

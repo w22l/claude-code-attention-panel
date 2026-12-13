@@ -47,6 +47,8 @@ export function session(on: On, initial?: string, now?: number) {
     // How often git was run, and switches that make the file fail.
     runs: 0,
     isUnreadable: false,
+    // How often the list was read.
+    reads: 0,
     // Set, a read of the list fails with this message instead (not a missing file).
     readFailure: undefined as string | undefined,
     isUnwritable: false,
@@ -124,6 +126,7 @@ export function session(on: On, initial?: string, now?: number) {
       return { value: other }
     }
     // Refused with why, as the engine refuses a read the OS refused.
+    world.reads += 1
     if (world.readFailure !== undefined) return { deny: world.readFailure }
     if (world.isUnreadable || world.text === undefined) return { deny: 'ENOENT: no such file or directory' }
 

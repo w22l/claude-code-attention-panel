@@ -438,6 +438,13 @@ async function pump($: EngineInterface, deps: RouterDeps): Promise<void> {
 // Called once, from session.start: every pass and every run uses that engine,
 // which lives as long as the session, not the engine of the hook that kicked it.
 export function startRouting($: EngineInterface, deps: RouterDeps): void {
+  // A session started again in this module starts its counts, queue and reasons
+  // again too. A run under way finishes; what waited in the queue is the owner's.
+  count = 0
+  failures = 0
+  pausedBy = undefined
+  queue.length = 0
+  reasons = {}
   chain = chain.then(async () => {
     await sweepRuns($)
     // Best effort: a store that fails here must not keep routing from starting.

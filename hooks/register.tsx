@@ -777,6 +777,8 @@ export const register: Register = (on, options) => {
   let isCaptureTurn = false
   // The first read of the list, started when the session starts.
   let loaded: Promise<unknown> = Promise.resolve()
+  // The five-second read: one, whichever start of the session set it last.
+  let tick: ReturnType<EngineInterface['clock']['every']> | undefined
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -839,7 +841,8 @@ export const register: Register = (on, options) => {
         void $.clock.after(START_WAIT, () => done())
       }),
     ])
-    $.clock.every(5000, async () => {
+    tick?.cancel()
+    tick = $.clock.every(5000, async () => {
       await loaded
       await refresh($, file)
     })
