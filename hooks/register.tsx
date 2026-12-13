@@ -191,11 +191,6 @@ function inTurn<T>(job: () => Promise<T>): Promise<T> {
   return run
 }
 
-// A read that failed because the file is not there (and not, say, because it may not be read).
-const isNoFile = (error: unknown): boolean =>
-  (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT') ||
-  /ENOENT|no such file/i.test(String(error instanceof Error ? error.message : error))
-
 // The ids of the open items in the list's text; empty when there is no list
 // or it cannot be read.
 function openIds(text: string | undefined): Set<string> {
@@ -250,13 +245,19 @@ function routerDeps($: EngineInterface, file: string, isTelling: boolean): Route
     root: () => projectRoot($),
     items: async () => (await read($, board)).items,
     isListRead: async () => (await read($, board)).error === undefined,
-    // Only a list that is not there is an empty one: any other failure to read says nothing about what is open.
+    // Only a list that is not there is an empty one: any other failure to read
+    // says nothing about what is open. Whether it is there is asked, not read from
+    // the wording of the failure.
     openNow: async () => {
       let raw: string
       try {
         raw = String(await $.fs.read(await sourceOf($, file)))
-      } catch (error) {
-        return isNoFile(error) ? [] : undefined
+      } catch {
+        const isThere = await sourceOf($, file)
+          .then(source => $.fs.exists(source))
+          .catch(() => true)
+
+        return isThere ? undefined : []
       }
       try {
         return parse(raw).items.filter(isOpen).map(item => item.id)

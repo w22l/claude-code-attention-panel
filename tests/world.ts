@@ -132,6 +132,7 @@ export function session(on: On, initial?: string, now?: number) {
 
     return { value: world.text }
   })
+  on('fs.exists', (_, e) => ({ value: e.path === FILE ? world.readFailure !== undefined || (!world.isUnreadable && world.text !== undefined) : world.files[e.path] !== undefined }))
   on('fs.write', (_, e) => {
     if (world.isUnwritable) throw new Error('EACCES')
     if (e.path === FILE) world.text = e.text
