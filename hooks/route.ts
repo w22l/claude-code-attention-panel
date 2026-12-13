@@ -436,9 +436,16 @@ async function pump($: EngineInterface, deps: RouterDeps): Promise<void> {
     for (let job = queue.shift(); job !== undefined; job = queue.shift()) {
       try {
         await runJob($, deps, job)
-      } catch {
+      } catch (error) {
+        // A run that throws is a failed run: counted towards the pause, and logged.
+        failures += 1
+        if (failures >= MAX_FAILURES) pausedBy ??= 'failures'
         const root = await deps.root().catch(() => undefined)
-        if (root !== undefined) await keep($, root, job, 'kept for you: delegate failed').catch(() => undefined)
+        if (root !== undefined) {
+          await keep($, root, job, 'kept for you: delegate failed').catch(() => undefined)
+          const why = clip(error instanceof Error ? error.message : String(error)) ?? ''
+          await note($, root, { id: job.id, title: job.item.title, route: 'delegate', outcome: 'failed', why })
+        }
       } finally {
         running = undefined
         await mirror($).catch(() => undefined)

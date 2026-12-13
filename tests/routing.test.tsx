@@ -617,3 +617,29 @@ test('G9: a budget raised while a delegate runs is the one its answer is counted
   await world.clock.advance(5000)
   expect((await view($)).running).toBe('pick-queue')
 })
+
+test('G10: a run that throws is counted and logged as failed', async ($, on) => {
+  const { world, calls } = delegating($, on)
+  world.store = new Proxy(world.store, {
+    get(target, key) {
+      if (key === 'personas') throw new Error('store unavailable')
+
+      return target[key as string]
+    },
+  })
+  await $.session.start(START)
+  for (let n = 1; n <= 4; n++) {
+    await add($, world, { ...DB, id: `q${n}` })
+    await world.clock.advance(1000)
+  }
+
+  expect(argvs(calls, 'opencode').length).toBe(0)
+  const state = await view($)
+  expect(state.reasons.q1).toBe('kept for you: delegate failed')
+  // The engine names a hook that throws in its own words.
+  const failed = logOf(world).find(entry => entry.id === 'q1' && entry.outcome !== undefined)
+  expect(failed).toMatchObject({ route: 'delegate', outcome: 'failed' })
+  expect(failed?.why).toBeTruthy()
+  expect(state.pausedBy).toBe('failures')
+  expect(state.reasons.q4).toBe('kept for you: delegation paused')
+})
