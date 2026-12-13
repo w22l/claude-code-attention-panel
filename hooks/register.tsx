@@ -376,6 +376,40 @@ async function change($: EngineInterface, file: string, edit: (entries: unknown[
   return { source, entries }
 }
 
+// The delegate's run folders (persona, item, policy, run script) live under the
+// panel's folder in HOME. Claude's file tools and shell may not touch them: a
+// change there would be a change to what the delegate is allowed to do.
+const GUARD_TEXT = "The attention panel's delegation files are kept by the panel. Ask the owner to change delegation with /attention setup."
+const GUARD_SEGMENT = '/.claude/attention-panel'
+
+// A path with `.`, `..` and repeated slashes resolved, and a leading `~` made HOME.
+function cleaned(path: string, home: string | undefined): string {
+  const full = path === '~' || path.startsWith('~/') ? `${home ?? '~'}${path.slice(1)}` : path
+  const kept: string[] = []
+  for (const part of full.split('/')) {
+    if (part === '..') kept.pop()
+    else if (part !== '' && part !== '.') kept.push(part)
+  }
+
+  return `/${kept.join('/')}`
+}
+
+// The reason a call is refused, or undefined. Without HOME the literal
+// `/.claude/attention-panel/` segment is guarded instead of nothing.
+async function guardDenial($: EngineInterface, e: Record<string, unknown>): Promise<string | undefined> {
+  const tool = String(e.tool)
+  if (tool === 'Bash') return typeof e.command === 'string' && e.command.includes('.claude/attention-panel') ? GUARD_TEXT : undefined
+  if (tool !== 'Edit' && tool !== 'Write' && tool !== 'NotebookEdit') return undefined
+  const path = tool === 'NotebookEdit' ? e.notebook_path : e.file_path
+  if (typeof path !== 'string') return undefined
+  const home = await $.env.get('HOME')
+  const base = typeof home === 'string' && home.startsWith('/') ? home : undefined
+  const place = `${cleaned(path, base)}/`
+  const isGuarded = base === undefined ? place.includes(`${GUARD_SEGMENT}/`) : place.startsWith(`${cleaned(base, undefined)}${GUARD_SEGMENT}/`)
+
+  return isGuarded ? GUARD_TEXT : undefined
+}
+
 // The first entry with that id: the one a press or a tool call means.
 const entryOf = (entries: unknown[], id: string): Entry | undefined => entries.filter(isEntry).find(one => one.id === id)
 
@@ -786,7 +820,7 @@ export const register: Register = (on, options) => {
       return inTurn(() => resolveItem($, file, e as Record<string, unknown>))
     }
 
-    return next(e)
+    return guardDenial($, e as Record<string, unknown>).then(deny => (deny === undefined ? next(e) : { deny }))
   }).catch(($, e, next) =>
     String(e.tool).startsWith('mcp__attention-panel__')
       ? { result: 'The action list could not be updated; edit the file directly.', isError: true }
