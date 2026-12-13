@@ -106,23 +106,31 @@ const runsFolder = (home: string): string => `${home.replace(/\/+$/, '')}/.claud
 const isMissing = (error: unknown): boolean => /ENOENT/.test(String(error instanceof Error ? error.message : error))
 
 // The pane's command line, as the shell cmux starts reads it. Every value is quoted.
+// opencode runs standalone, with the policy named in OPENCODE_CONFIG: the
+// background service ignores that variable, and may be told to skip the folder's config.
 const script = (dir: string, model: string, persona: string, item: string): string =>
-  `cd ${quote(dir)} && opencode run -m ${quote(model)} --file ${quote(persona)} --file ${quote(item)} ${quote(INSTRUCTION)}` +
+  `cd ${quote(dir)} && OPENCODE_CONFIG=${quote(`${dir}/opencode.json`)} opencode run --standalone -m ${quote(model)} --file ${quote(persona)} --file ${quote(item)} ${quote(INSTRUCTION)}` +
   ` > ${quote(`${dir}/answer.txt`)} 2>${quote(`${dir}/error.txt`)}; echo $? > ${quote(`${dir}/exit.txt`)}\n`
 
 type Ended = { kind: 'exit'; code: number; output: string; error: string } | { kind: 'timeout' } | { kind: 'failed'; why: string }
 
 // Starts the delegate in a cmux pane, polls for its exit and closes the pane:
-// on exit, or by force at the time limit. Undefined when no pane could be opened.
+// on exit, or by force at the time limit. Undefined when cmux could not open a
+// pane, so the run goes headless. A split that exited 0 with no OK line may
+// have opened a pane anyway: that is a failure, never a second run.
 async function inPane($: EngineInterface, dir: string, limitMs: number): Promise<Ended | undefined> {
-  let surface: string | undefined
+  let split: Awaited<ReturnType<EngineInterface['process']['run']>>
   try {
-    const split = await $.process.run(['cmux', 'new-split', 'right', '--focus', 'false', '--command', `sh ${quote(`${dir}/run.sh`)}`])
-    surface = /^OK surface:(\S+)/.exec(split.stdout.trimStart())?.[1]
+    split = await $.process.run(['cmux', 'new-split', 'right', '--focus', 'false', '--command', `sh ${quote(`${dir}/run.sh`)}`])
   } catch {
     return undefined
   }
-  if (surface === undefined) return undefined
+  const surface = /^\s*OK surface:(\S+)/m.exec(split.stdout)?.[1]
+  if (surface === undefined) {
+    if (split.exitCode !== 0) return undefined
+
+    return { kind: 'failed', why: 'cmux gave no surface for the pane' }
+  }
   const pane = surface
   const read = (name: string): Promise<string | undefined> => $.fs.read(`${dir}/${name}`).catch(() => undefined)
 
@@ -165,8 +173,8 @@ async function inPane($: EngineInterface, dir: string, limitMs: number): Promise
 async function headless($: EngineInterface, dir: string, model: string, limitMs: number): Promise<Ended> {
   try {
     const run = await $.process.run(
-      ['opencode', 'run', '-m', model, '--file', `${dir}/persona.md`, '--file', `${dir}/item.json`, INSTRUCTION],
-      { cwd: dir, timeoutMs: Math.min(limitMs, MAX_RUN_MS) },
+      ['opencode', 'run', '--standalone', '-m', model, '--file', `${dir}/persona.md`, '--file', `${dir}/item.json`, INSTRUCTION],
+      { cwd: dir, env: { OPENCODE_CONFIG: `${dir}/opencode.json` }, stdin: '', timeoutMs: Math.min(limitMs, MAX_RUN_MS) },
     )
 
     return { kind: 'exit', code: run.exitCode, output: run.stdout, error: run.stderr }
@@ -192,6 +200,8 @@ export async function runDelegate($: EngineInterface, input: Input): Promise<Run
   })
   try {
     const { item, persona, timeLimitSec } = input
+    // A model with a leading dash would reach opencode as a flag.
+    if (typeof persona.model !== 'string' || persona.model.startsWith('-')) return await failed('bad model')
     const home = await $.env.get('HOME')
     if (typeof home !== 'string' || !home.startsWith('/')) return await failed('HOME is not set to an absolute path')
     const name = String(item.id).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'item'

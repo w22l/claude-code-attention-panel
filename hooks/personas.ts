@@ -44,8 +44,9 @@ export const DEFAULTS: Settings = {
 const PLAIN_NAME = /^[A-Za-z0-9._-]{1,64}$/
 export const isPlainName = (name: string): boolean => typeof name === 'string' && PLAIN_NAME.test(name)
 
-// An opencode model id: plain characters only, since it reaches a shell command line.
-const MODEL_ID = /^[A-Za-z0-9._:/@-]{1,100}$/
+// An opencode model id: plain characters only, since it reaches a shell command line,
+// and no leading dash, so opencode never reads it as a flag.
+const MODEL_ID = /^[A-Za-z0-9._:/@][A-Za-z0-9._:/@-]{0,99}$/
 export const isModelId = (m: unknown): m is string => typeof m === 'string' && MODEL_ID.test(m)
 
 const ANSWER_TYPES = ['confirm', 'choice', 'multi', 'text']

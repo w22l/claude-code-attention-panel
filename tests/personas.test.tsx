@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import {
   DEFAULTS,
+  isModelId,
   DEFAULT_MODEL,
   STARTERS,
   claimLock,
@@ -145,7 +146,7 @@ test('a damaged lock record is treated as absent', async () => {
 test('a persona with an unsafe model is dropped on load and refused on save', async () => {
   const fake = fakeEngine()
   const good = personaFrom({ name: 'good', field: 'f', values: 'v', escalate: 'e', model: 'ollama/qwen4:35b-a3b-nvfp4' })
-  for (const model of ['x" ; rm -rf ~ #', 'has space', '', "a'b", 'm'.repeat(101), 'a$(b)']) {
+  for (const model of ['x" ; rm -rf ~ #', 'has space', '', "a'b", 'm'.repeat(101), 'a$(b)', '--auto', '-m']) {
     await fake.store.set('personas', [{ ...good, name: 'bad', model }, good])
     expect((await loadPersonas(fake.engine)).map((p) => p.name)).toEqual(['good'])
     await expect(savePersona(fake.engine, { ...good, model })).rejects.toThrow()
@@ -175,4 +176,11 @@ test('standing rules are validated deeply, bad ones dropped', async () => {
   ]
   await fake.store.set('settings:/a', { standingRules: [bad[0], ok, ...bad.slice(1), good2, good3] })
   expect((await loadSettings(fake.engine, '/a')).standingRules).toEqual([ok, good2, good3])
+})
+
+test('a model id may not start with a dash, so opencode never reads it as a flag', () => {
+  expect(isModelId('--auto')).toBe(false)
+  expect(isModelId('-x')).toBe(false)
+  expect(isModelId('ollama/qwen4:35b-a3b-nvfp4')).toBe(true)
+  expect(isModelId('a-b')).toBe(true)
 })

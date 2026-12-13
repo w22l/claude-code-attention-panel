@@ -74,7 +74,7 @@ test('the policy file and absolute paths are always handed over', async () => {
   const files = [...sh.matchAll(/--file '([^']*)'/g)].map(m => m[1]!)
   expect(files).toEqual([`${dir}/persona.md`, `${dir}/item.json`])
   for (const path of files) expect(path.startsWith('/home/me/')).toBe(true)
-  expect(sh.startsWith(`cd '${dir}' && opencode run -m 'ollama/qwen' `)).toBe(true)
+  expect(sh.startsWith(`cd '${dir}' && OPENCODE_CONFIG='${dir}/opencode.json' opencode run --standalone -m 'ollama/qwen' `)).toBe(true)
   expect(sh).toContain(`> '${dir}/answer.txt' 2>'${dir}/error.txt'; echo $? > '${dir}/exit.txt'`)
   expect(sh).toContain(`'${INSTRUCTION}'`)
   const split = fake.runs.find(r => r.argv[1] === 'new-split')
@@ -238,8 +238,10 @@ test('without cmux the delegate runs headless', async () => {
     expect(result.reply).toEqual({ selected: ['A'] })
     const dir = dirOf(fake)
     const call = fake.runs.find(r => r.argv[0] === 'opencode')
-    expect(call?.argv).toEqual(['opencode', 'run', '-m', 'ollama/qwen', '--file', `${dir}/persona.md`, '--file', `${dir}/item.json`, INSTRUCTION])
+    expect(call?.argv).toEqual(['opencode', 'run', '--standalone', '-m', 'ollama/qwen', '--file', `${dir}/persona.md`, '--file', `${dir}/item.json`, INSTRUCTION])
     expect(call?.init?.cwd).toBe(dir)
+    expect(call?.init?.env).toEqual({ OPENCODE_CONFIG: `${dir}/opencode.json` })
+    expect(call?.init?.stdin).toBe('')
     expect(call?.init?.timeoutMs).toBe(120_000)
     expect(fake.files[`${dir}/opencode.json`]).toBe(POLICY)
   }
@@ -291,4 +293,47 @@ test('run folders older than seven days are removed', async () => {
   const empty = fakeEngine()
   await sweepRuns(empty.engine)
   expect(empty.runs).toEqual([])
+})
+
+test('the policy is loaded standalone from the run folder, whatever the service ignores', async () => {
+  const fake = paneFake("/Users/o'neil smith")
+  const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  await settle()
+  const dir = dirOf(fake)
+  const quotedDir = `'${dir.replaceAll("'", `'\\''`)}`
+  const sh = fake.files[`${dir}/run.sh`]!
+  expect(sh).toContain(` && OPENCODE_CONFIG=${quotedDir}/opencode.json' opencode run --standalone -m `)
+  finish(fake, json('A'))
+  await fake.clock.advance(2000)
+  expect((await running).outcome).toBe('answered')
+})
+
+test('a model that starts with a dash is refused before anything runs', async () => {
+  for (const model of ['--auto', '-x']) {
+    const fake = paneFake()
+    const result = await runDelegate(fake.engine, { item: CHOICE, persona: { ...PERSONA, model }, timeLimitSec: 300 })
+    expect(result.outcome).toBe('failed')
+    expect(result.why).toBe('bad model')
+    expect(fake.runs).toEqual([])
+  }
+})
+
+test('a banner line before OK still finds the pane', async () => {
+  const fake = fakeEngine()
+  fake.exec = argv => (argv[1] === 'new-split' ? ran('cmux 1.2: note\nOK surface:9 workspace:1\n') : ran())
+  const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  await settle()
+  finish(fake, json('B'))
+  await fake.clock.advance(2000)
+  expect((await running).outcome).toBe('answered')
+  expect(fake.runs.some(r => r.argv[0] === 'opencode')).toBe(false)
+  expect(fake.runs.find(r => r.argv[1] === 'close-surface')?.argv).toEqual(['cmux', 'close-surface', '--surface', '9', '--force'])
+})
+
+test('a split that exits 0 without OK fails rather than running twice', async () => {
+  const fake = fakeEngine()
+  fake.exec = argv => (argv[1] === 'new-split' ? ran('something else\n') : ran())
+  const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  expect(result.outcome).toBe('failed')
+  expect(fake.runs.some(r => r.argv[0] === 'opencode')).toBe(false)
 })
