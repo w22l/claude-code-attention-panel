@@ -1,4 +1,4 @@
-import type { EngineInterface } from 'claude-code'
+import type { EngineInterface, ProcessRunInit, ProcessRunResult } from 'claude-code'
 
 export type ClassifyCall = { text: string; labels: readonly string[]; options?: { model?: string } }
 
@@ -18,18 +18,77 @@ export function fakeStore(data: Map<string, string> = new Map()) {
   }
 }
 
+export type RunCall = { argv: string[]; init?: ProcessRunInit }
+
+export const ran = (stdout = '', exitCode = 0, stderr = ''): ProcessRunResult => ({
+  exitCode,
+  stdout,
+  stderr,
+  isStdoutTruncated: false,
+  isStderrTruncated: false,
+})
+
+// Lets every pending promise chain run on before the test looks again.
+export async function settle(rounds = 20): Promise<void> {
+  for (let i = 0; i < rounds; i++) await new Promise<void>(resolve => resolve())
+}
+
+type Pending = { at: number; period?: number; fn: () => void; isCancelled: boolean }
+
+// A clock the test moves on by hand: `every` and `after` fire only inside `advance`.
+export function fakeClock(start = 1_000_000) {
+  const timers: Pending[] = []
+  const clock = {
+    time: start,
+    timers,
+    now: async () => clock.time,
+    add(ms: number, fn: () => void, period?: number) {
+      const timer: Pending = { at: clock.time + ms, period, fn, isCancelled: false }
+      timers.push(timer)
+
+      return { cancel: () => void (timer.isCancelled = true) }
+    },
+    // Fires each timer due within `ms`, in time order, letting the mod's promises run between.
+    async advance(ms: number) {
+      const end = clock.time + ms
+      await settle()
+      for (;;) {
+        const due = timers.filter(t => !t.isCancelled && t.at <= end).sort((a, b) => a.at - b.at)[0]
+        if (!due) break
+        clock.time = due.at
+        if (due.period === undefined) due.isCancelled = true
+        else due.at += due.period
+        await due.fn()
+        await settle()
+      }
+      clock.time = end
+      await settle()
+    },
+  }
+
+  return clock
+}
+
 // A hand-made engine with `model.classify`, `store` and `session.id`, for tests that
 // call the exports directly. `reply` is what the classifier returns: a label,
 // undefined, or an Error to throw. Every classify call is recorded, in order.
+// Also: `env.get` (HOME is `home`), `fs.read`/`write`/`list` over `files`,
+// `process.run` answered by `exec` (which may throw) and recorded in `runs`,
+// and a `clock` the test advances.
 export function fakeEngine(
   reply: string | undefined | Error = undefined,
-  opts: { store?: ReturnType<typeof fakeStore>; sessionId?: string } = {},
+  opts: { store?: ReturnType<typeof fakeStore>; sessionId?: string; home?: string } = {},
 ) {
   const fake = {
     reply,
     calls: [] as ClassifyCall[],
     store: opts.store ?? fakeStore(),
     written: [] as { path: string; text: string }[],
+    files: {} as Record<string, string>,
+    home: opts.home ?? ('/home/me' as string | undefined),
+    runs: [] as RunCall[],
+    exec: (_argv: string[], _init?: ProcessRunInit): ProcessRunResult | Promise<ProcessRunResult> => ran(),
+    clock: fakeClock(),
     engine: undefined as unknown as EngineInterface,
   }
   const model = {
@@ -43,10 +102,44 @@ export function fakeEngine(
   const fs = {
     write: async (path: string, text: string) => {
       fake.written.push({ path, text })
+      fake.files[path] = text
+    },
+    read: async (path: string) => {
+      const text = fake.files[path]
+      if (text === undefined) throw new Error(`ENOENT: no such file, open '${path}'`)
+
+      return text
+    },
+    // The entries directly in `path`: a file is a key there, a folder any key below it.
+    list: async (path: string) => {
+      const prefix = `${path.replace(/\/$/, '')}/`
+      const names = new Map<string, 'file' | 'dir'>()
+      for (const key of Object.keys(fake.files)) {
+        if (!key.startsWith(prefix)) continue
+        const rest = key.slice(prefix.length)
+        const cut = rest.indexOf('/')
+        names.set(cut < 0 ? rest : rest.slice(0, cut), cut < 0 ? 'file' : 'dir')
+      }
+      if (names.size === 0) throw new Error(`ENOENT: no such directory, scandir '${path}'`)
+
+      return [...names].map(([name, kind]) => ({ name, kind, size: 0, mtimeMs: 0, isLink: false }))
     },
   }
+  const env = { get: async (name: string) => (name === 'HOME' ? fake.home : undefined) }
+  const process = {
+    run: async (argv: readonly string[], init?: ProcessRunInit) => {
+      fake.runs.push({ argv: [...argv], init })
+
+      return fake.exec([...argv], init)
+    },
+  }
+  const clock = {
+    now: () => fake.clock.now(),
+    every: (ms: number, fn: () => void) => fake.clock.add(ms, fn, ms),
+    after: (ms: number, fn: () => void) => fake.clock.add(ms, fn),
+  }
   const session = { id: async () => opts.sessionId ?? 's1' }
-  fake.engine = { model, store: fake.store, session, fs } as unknown as EngineInterface
+  fake.engine = { model, store: fake.store, session, fs, env, process, clock } as unknown as EngineInterface
 
   return fake
 }
