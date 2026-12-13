@@ -488,3 +488,20 @@ test('a store that fails is named to the owner, from the command and from Save',
   expect(await ui.find({ type: 'Text', text: 'Delegation settings could not be saved.' })).toBeDefined()
   await ui.unmount()
 })
+
+test('a list that fails to read for a reason other than being missing keeps delegation off', async ($, on) => {
+  const world = world0($, on, { initial: list(OLD) })
+  await $.session.start(START)
+  await world.clock.settle()
+  world.readFailure = 'EACCES: permission denied'
+  const said = await $.command.run(mode('mode partial'))
+
+  expect(said.text).toBe('The action list cannot be read now, so delegation stays off. Repair the file, then try again.')
+  expect(world.store[`settings:${ROOT}`]).toBeUndefined()
+
+  // A list that is not there at all is an empty one: delegation turns on with no backlog.
+  world.readFailure = undefined
+  world.text = undefined
+  expect((await $.command.run(mode('mode partial'))).text).toBe('Delegation is now partial.')
+  expect(settingsOf(world).backlog).toEqual([])
+})
