@@ -1,0 +1,348 @@
+import type { ProcessRunResult } from 'claude-code'
+import { expect, test } from 'claude-code/testing'
+
+import type { DelegationView, LogEntry, Settings } from '../types'
+import { ADD, PANE, START, list, saved, session } from './world'
+import type { Entry, Tooling } from './world'
+
+const tool = ($: unknown): Tooling => ($ as { tool: Tooling }).tool
+type World = ReturnType<typeof session>
+
+const NOW = Date.parse('2026-12-13T10:00:00Z')
+const ROOT = '/proj'
+const DB = { id: 'pick-db', kind: 'decision', title: 'Which database for the cache layer?', answer_type: 'choice', options: ['Postgres', 'Redis'] }
+const told = (persona: string, id: string): string =>
+  `The ${persona} delegate answered action item "${id}" in the attention panel. Read the item in .claude/action-items.json and act on that answer, then update the list.`
+
+const ran = (stdout = '', exitCode = 0, stderr = ''): ProcessRunResult => ({
+  exitCode,
+  stdout,
+  stderr,
+  isStdoutTruncated: false,
+  isStderrTruncated: false,
+})
+const json = (answer: unknown, reasoning = 'It is the team standard.') => `${JSON.stringify({ answer, reasoning })}\n`
+
+// The delegation view as the mod last wrote it, seen on its way to the store of state.
+const views = new WeakMap<object, DelegationView>()
+const view = async ($: unknown): Promise<DelegationView> => views.get($ as object) ?? ({ reasons: {} } as unknown as DelegationView)
+const logOf = (world: World): LogEntry[] => (world.store[`log:${ROOT}`] as LogEntry[] | undefined) ?? []
+const settingsOf = (world: World): Settings => world.store[`settings:${ROOT}`] as Settings
+const argvs = (calls: string[][], first: string): string[][] => calls.filter(argv => argv[0] === first)
+
+// A world with delegation on. Commands go to `calls`; opencode answers with
+// `reply` (headless, since cmux opens no pane) unless `isPane`, when cmux opens
+// a pane and the test finishes each run by hand with `finish`.
+function delegating($: unknown, on: Parameters<typeof session>[0], options: { initial?: string; settings?: Entry; isPane?: boolean; reply?: () => ProcessRunResult } = {}) {
+  const world = session(on, options.initial ?? '[]', NOW)
+  on('state.set', (_, e, next) => {
+    // A shaped value travels as { shape, value }.
+    const write = e as { plugin?: string; key?: string; value?: { value?: unknown } }
+    if (write.plugin === 'attention-panel' && write.key === 'delegation') views.set($ as object, write.value?.value as DelegationView)
+
+    return next(e)
+  })
+  world.store[`settings:${ROOT}`] = { mode: 'partial', ...options.settings }
+  const calls: string[][] = []
+  const dirs: string[] = []
+  world.exec = argv => {
+    calls.push(argv)
+    if (argv[0] === 'mkdir') {
+      dirs.push(argv[argv.length - 1] ?? '')
+
+      return ran()
+    }
+    if (argv[0] === 'cmux' && argv[1] === 'new-split') return options.isPane ? ran('OK surface:7 workspace:1\n') : ran('', 1, 'no cmux')
+    if (argv[0] === 'cmux' || argv[0] === 'rm') return ran()
+    if (argv[0] === 'opencode') return (options.reply ?? (() => ran(json('Postgres'))))()
+
+    return ran('', 1)
+  }
+  const finish = (index: number, output: string, exit = '0\n') => {
+    const dir = dirs[index] ?? ''
+    world.files[`${dir}/answer.txt`] = output
+    world.files[`${dir}/error.txt`] = ''
+    world.files[`${dir}/exit.txt`] = exit
+  }
+
+  return { world, calls, dirs, finish }
+}
+
+const add = async ($: unknown, world: World, item: Entry) => {
+  await tool($).call({ tool: ADD, ...item })
+  await world.clock.settle()
+}
+
+test('a routine item is answered by the delegate and Claude is told in fixed words', async ($, on) => {
+  const { world, calls } = delegating($, on)
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+
+  const item = saved(world)[0] ?? {}
+  expect(item.response).toBe('answered')
+  expect(item.selected).toEqual(['Postgres'])
+  expect(item.answeredBy).toBe('delegate:generalist')
+  expect(item.reasoning).toBe('It is the team standard.')
+  expect(world.prompts.at(-1)).toBe(told('generalist', 'pick-db'))
+  for (const word of ['database', 'cache', 'Postgres', 'Redis', 'standard']) expect(world.prompts.join('\n')).not.toContain(word)
+  expect(argvs(calls, 'opencode').length).toBe(1)
+  expect(logOf(world).map(entry => [entry.route, entry.outcome])).toEqual([
+    ['delegate', undefined],
+    ['delegate', 'answered'],
+  ])
+  const answered = logOf(world)[1]
+  expect(answered?.persona).toBe('generalist')
+  expect(answered?.answer).toEqual({ selected: ['Postgres'] })
+  expect((await view($)).count).toBe(1)
+  // The lock is held, and renewed by the five-second beat.
+  expect(world.store[`lock:${ROOT}`]).toEqual({ session: 's1', at: world.clock.now() })
+})
+
+test('a floor item is held for the owner with the reason', async ($, on) => {
+  const { world, calls } = delegating($, on)
+  await $.session.start(START)
+  await add($, world, { id: 'ship', kind: 'decision', title: 'Deploy the staging build now?', answer_type: 'confirm' })
+  await world.clock.advance(5000)
+
+  expect(argvs(calls, 'opencode').length).toBe(0)
+  expect(argvs(calls, 'mkdir').length).toBe(0)
+  expect(world.classified.length).toBe(0)
+  expect((await view($)).reasons.ship).toBe('kept for you: publish')
+  expect(logOf(world)).toEqual([expect.objectContaining({ id: 'ship', route: 'owner', reason: 'kept for you: publish' })])
+  expect(saved(world)[0]?.response).toBeUndefined()
+  expect(world.prompts.length).toBe(0)
+})
+
+test('items open when delegation starts stay with the owner', async ($, on) => {
+  const open = { id: 'old', kind: 'decision', title: 'Which name for the helper?', answer: { type: 'choice', options: ['a', 'b'] } }
+  const { world, calls } = delegating($, on, { initial: list(open) })
+  await $.session.start(START)
+  await world.clock.advance(15000)
+
+  expect(settingsOf(world).backlog).toEqual(['old'])
+  expect(world.classified.length).toBe(0)
+  expect(argvs(calls, 'opencode').length).toBe(0)
+  expect(saved(world)[0]?.response).toBeUndefined()
+  // A new item is still delegated.
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  expect(saved(world)[1]?.answeredBy).toBe('delegate:generalist')
+  expect(saved(world)[0]?.response).toBeUndefined()
+})
+
+test('the owner answering first wins over a late delegate', async ($, on) => {
+  const { world, calls, finish } = delegating($, on, { isPane: true })
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  expect(argvs(calls, 'cmux').filter(argv => argv[1] === 'new-split').length).toBe(1)
+  expect((await view($)).running).toBe('pick-db')
+
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'pick:pick-db:1' })
+  expect(saved(world)[0]?.selected).toEqual(['Redis'])
+  const prompts = world.prompts.length
+
+  finish(0, json('Postgres'))
+  await world.clock.advance(2000)
+  const item = saved(world)[0] ?? {}
+  expect(item.selected).toEqual(['Redis'])
+  expect(item.answeredBy).toBeUndefined()
+  expect(item.reasoning).toBeUndefined()
+  expect(world.prompts.length).toBe(prompts)
+  expect(logOf(world).at(-1)).toMatchObject({ id: 'pick-db', route: 'delegate', outcome: 'invalid', why: 'question changed' })
+  expect((await view($)).count).toBe(0)
+  expect((await view($)).running).toBeUndefined()
+  await ui.unmount()
+})
+
+test('an edited item is judged again and a stale run is refused', async ($, on) => {
+  const { world, calls, finish } = delegating($, on, { isPane: true })
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  const splits = () => argvs(calls, 'cmux').filter(argv => argv[1] === 'new-split').length
+  expect(splits()).toBe(1)
+
+  // Claude rewrites the question while the delegate is answering the old one.
+  await add($, world, { ...DB, title: 'Which database for the session store?' })
+  await world.clock.advance(5000)
+  expect(world.classified.length).toBe(2)
+  expect(splits()).toBe(1)
+
+  finish(0, json('Postgres'))
+  await world.clock.advance(2000)
+  expect(saved(world)[0]?.response).toBeUndefined()
+  expect(logOf(world).find(entry => entry.outcome === 'invalid')).toMatchObject({ why: 'question changed' })
+
+  // The new wording gets a run of its own, and that answer is taken.
+  await world.clock.advance(5000)
+  expect(splits()).toBe(2)
+  finish(1, json('Redis'))
+  await world.clock.advance(2000)
+  expect(saved(world)[0]?.selected).toEqual(['Redis'])
+  expect(saved(world)[0]?.title).toBe('Which database for the session store?')
+  expect(world.prompts).toEqual([told('generalist', 'pick-db')])
+})
+
+test('escalate hands the item to the owner for good', async ($, on) => {
+  const { world, calls } = delegating($, on, { reply: () => ran(json('escalate', 'Not enough facts.')) })
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+
+  expect(saved(world)[0]?.response).toBeUndefined()
+  expect(settingsOf(world).ownerOnly).toEqual(['pick-db'])
+  expect((await view($)).reasons['pick-db']).toBe('kept for you: delegate escalated')
+  expect(logOf(world).at(-1)).toMatchObject({ outcome: 'escalated', reasoning: 'Not enough facts.' })
+
+  // Reworded later, it is not routed again.
+  await add($, world, { ...DB, title: 'Which database for the cache tier?' })
+  await world.clock.advance(10000)
+  expect(world.classified.length).toBe(1)
+  expect(argvs(calls, 'opencode').length).toBe(1)
+  expect(world.prompts.length).toBe(0)
+})
+
+test('the twenty-first answer waits for the owner', async ($, on) => {
+  const { world, calls } = delegating($, on, { settings: { budget: 20 } })
+  await $.session.start(START)
+  for (let n = 1; n <= 21; n++) {
+    await add($, world, { ...DB, id: `q${n}` })
+    await world.clock.advance(1000)
+  }
+  await world.clock.advance(5000)
+
+  const items = saved(world)
+  expect(items.filter(item => item.answeredBy === 'delegate:generalist').length).toBe(20)
+  expect(items[20]?.response).toBeUndefined()
+  expect(argvs(calls, 'opencode').length).toBe(20)
+  const state = await view($)
+  expect(state.count).toBe(20)
+  expect(state.budget).toBe(20)
+  expect(state.pausedBy).toBe('budget')
+  expect(state.reasons.q21).toBe('kept for you: delegation paused')
+  expect(logOf(world).at(-1)).toMatchObject({ id: 'q21', route: 'owner', reason: 'kept for you: delegation paused' })
+})
+
+test('three failures in a row pause delegation', async ($, on) => {
+  const { world, calls } = delegating($, on, { reply: () => ran('', 1, 'model crashed') })
+  await $.session.start(START)
+  for (let n = 1; n <= 4; n++) {
+    await add($, world, { ...DB, id: `q${n}` })
+    await world.clock.advance(1000)
+  }
+
+  expect(argvs(calls, 'opencode').length).toBe(3)
+  const state = await view($)
+  expect(state.pausedBy).toBe('failures')
+  expect(state.reasons.q1).toBe('kept for you: delegate failed')
+  expect(state.reasons.q4).toBe('kept for you: delegation paused')
+  expect(saved(world).every(item => item.response === undefined)).toBe(true)
+  expect(settingsOf(world).mode).toBe('partial')
+})
+
+test('a missing opencode turns delegation off', async ($, on) => {
+  const { world, calls } = delegating($, on, { reply: () => ran('', 127, 'sh: opencode: command not found') })
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+
+  expect((await view($)).pausedBy).toBe('no-opencode')
+  expect((await view($)).reasons['pick-db']).toBe('kept for you: delegate failed')
+  expect(settingsOf(world).mode).toBe('off')
+  expect(saved(world)[0]?.response).toBeUndefined()
+
+  await add($, world, { ...DB, id: 'next' })
+  await world.clock.advance(5000)
+  expect(argvs(calls, 'opencode').length).toBe(1)
+  expect(world.classified.length).toBe(1)
+})
+
+test('a second session on the project does not delegate', async ($, on) => {
+  const { world, calls } = delegating($, on)
+  world.store[`lock:${ROOT}`] = { session: 's2', at: NOW }
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+
+  expect((await view($)).isElsewhere).toBe(true)
+  expect(world.classified.length).toBe(0)
+  expect(argvs(calls, 'opencode').length).toBe(0)
+  expect(argvs(calls, 'mkdir').length).toBe(0)
+  expect(world.store[`lock:${ROOT}`]).toEqual({ session: 's2', at: NOW })
+  expect(saved(world)[0]?.response).toBeUndefined()
+})
+
+test('delegate answers are told even with tellClaude off', { options: { tellClaude: false } }, async ($, on) => {
+  const { world } = delegating($, on)
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+
+  expect(saved(world)[0]?.answeredBy).toBe('delegate:generalist')
+  expect(world.prompts).toEqual([told('generalist', 'pick-db')])
+})
+
+test('only one delegate runs at a time', async ($, on) => {
+  const { world, calls, finish } = delegating($, on, { isPane: true })
+  await $.session.start(START)
+  await add($, world, DB)
+  await add($, world, { ...DB, id: 'pick-queue', title: 'Which queue library for the jobs?' })
+  await world.clock.advance(5000)
+  const splits = () => argvs(calls, 'cmux').filter(argv => argv[1] === 'new-split').length
+  expect(splits()).toBe(1)
+  expect((await view($)).running).toBe('pick-db')
+  await world.clock.advance(10000)
+  expect(splits()).toBe(1)
+
+  finish(0, json('Postgres'))
+  await world.clock.advance(2000)
+  expect(saved(world)[0]?.answeredBy).toBe('delegate:generalist')
+  expect(splits()).toBe(2)
+  expect((await view($)).running).toBe('pick-queue')
+
+  finish(1, json('Redis'))
+  await world.clock.advance(2000)
+  expect(saved(world)[1]?.selected).toEqual(['Redis'])
+  expect(world.prompts).toEqual([told('generalist', 'pick-db'), told('generalist', 'pick-queue')])
+})
+
+test('a step only the owner can take is never delegated', async ($, on) => {
+  const { world, calls } = delegating($, on)
+  await $.session.start(START)
+  await add($, world, { id: 'login', kind: 'blocked', title: 'Log in to the staging dashboard' })
+  await add($, world, { id: 'read', kind: 'review', title: 'Read the new onboarding page' })
+  await world.clock.advance(5000)
+
+  expect(world.classified.length).toBe(0)
+  expect(argvs(calls, 'opencode').length).toBe(0)
+  const state = await view($)
+  expect(state.reasons.login).toBe('kept for you: needs you to act')
+  expect(state.reasons.read).toBe('kept for you: needs you to act')
+  expect(saved(world).every(item => item.done === false && item.response === undefined)).toBe(true)
+})
+
+test('a persona that is gone falls back to the generalist, and the log says so', async ($, on) => {
+  const { world } = delegating($, on, { settings: { persona: 'retired' } })
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+
+  expect(saved(world)[0]?.answeredBy).toBe('delegate:generalist')
+  expect(world.prompts).toEqual([told('generalist', 'pick-db')])
+  expect(logOf(world).at(-1)).toMatchObject({ persona: 'generalist', reason: 'persona retired not found; generalist used' })
+})
+
+test('with delegation off nothing is judged or run', async ($, on) => {
+  const { world, calls } = delegating($, on, { settings: { mode: 'off' } })
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(10000)
+
+  expect(world.classified.length).toBe(0)
+  expect(argvs(calls, 'opencode').length).toBe(0)
+  expect(world.store[`lock:${ROOT}`]).toBeUndefined()
+  expect(logOf(world)).toEqual([])
+})

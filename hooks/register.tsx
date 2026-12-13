@@ -3,6 +3,8 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { ActionItem, AnswerSpec, AnswerType, Board, Draft, Drafts, Reply } from '../types'
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, formatOf, isEntry, readAnswer, text } from './format'
+import { isPlainName } from './personas'
+import { type By, type RouterDeps, kickRouting, startRouting } from './route'
 
 const PANE = 'attention'
 const TITLE = 'Needs your attention'
@@ -25,6 +27,8 @@ const LABEL: Record<Group, string> = {
 const ORDER: Group[] = [...KINDS, 'other']
 // An id the mod can name in a prompt it sends for the person.
 const SAFE_ID = /^[A-Za-z0-9._-]{1,64}$/
+// The fields an answer writes on an item; all of them go when it is taken back or asked again.
+const ANSWER_FIELDS = ['response', 'selected', 'note', 'respondedAt', 'answeredBy', 'reasoning']
 // Theme keys, so the headings follow the person's Claude Code theme.
 // The colour a command is drawn in: the one the prompt uses for a shell line.
 const COMMAND = 'bashBorder'
@@ -146,6 +150,8 @@ function clean(one: Entry): ActionItem {
     ...(one.answer === undefined || one.answer === null ? {} : { answer: one.answer as AnswerSpec }),
     ...(responses.includes(one.response as string) ? { response: one.response as ActionItem['response'] } : {}),
     ...(hasSelected ? { selected: one.selected as string[] } : {}),
+    ...picked('answeredBy'),
+    ...picked('reasoning'),
   }
 }
 
@@ -215,7 +221,30 @@ function duplicatesOf(items: ActionItem[]): string[] {
 // nothing else. `null` is a file that was not there.
 let last: { source: string; text: string | null } | undefined
 
+// Set when the mod registers: what the routing of new items to a delegate needs.
+let routing: { file: string; isTelling: boolean } | undefined
+
+function routerDeps($: EngineInterface, file: string, isTelling: boolean): RouterDeps {
+  return {
+    root: () => projectRoot($),
+    items: async () => (await read($, board)).items,
+    openNow: async () => [...openIds(await rawList($, file))],
+    shownOf,
+    answer: (id, seen, reply, by) => inTurn(() => answer($, file, id, seen, reply, isTelling, by)),
+  }
+}
+
+// Every read of the list ends with a routing pass, which runs on its own and
+// is never waited for here.
 async function refresh($: EngineInterface, file: string): Promise<void> {
+  try {
+    await reload($, file)
+  } finally {
+    if (routing) kickRouting($, routerDeps($, routing.file, routing.isTelling))
+  }
+}
+
+async function reload($: EngineInterface, file: string): Promise<void> {
   let source = file
   let text: string | null = null
   try {
@@ -370,7 +399,9 @@ const MOVED = 'The question changed; look again.'
 // An answer given in the pane is written onto the item in the list file, so it
 // survives the session and Claude finds it there. The file is read again
 // first, so an edit made since the pane last drew is kept; an answer to a
-// question that is no longer the one drawn is refused.
+// question that is no longer the one drawn is refused. `by` names a delegate
+// or a standing rule that answered in the owner's place. Says whether the
+// answer was written.
 async function answer(
   $: EngineInterface,
   file: string,
@@ -378,7 +409,8 @@ async function answer(
   seen: string,
   reply: Reply,
   isTelling: boolean,
-): Promise<void> {
+  by?: By,
+): Promise<boolean> {
   let hasRecommendation = false
   const changed = await change($, file, entries => {
     const item = entryOf(entries, id)
@@ -387,6 +419,8 @@ async function answer(
     if (!item || !view || view.done || view.response) return GONE
     if (shownOf(view) !== seen) return MOVED
     const format = formatOf(view)
+    // A step only the owner can take is never done in their name.
+    if (by && format.isClosing) return MOVED
     hasRecommendation = Boolean(view.recommendation)
     // Only what this answer gives goes onto the item. A note or picks already
     // there were not the person's, and are taken off so the answer does not
@@ -408,17 +442,37 @@ async function answer(
       given.response = 'answered'
       given.note = reply.note
     }
-    for (const key of ['response', 'selected', 'note', 'respondedAt']) delete item[key]
+    if (by) {
+      given.answeredBy = by.kind === 'rule' ? 'rule' : `delegate:${by.persona}`
+      if (by.kind === 'delegate') given.reasoning = by.reasoning
+    }
+    for (const key of ANSWER_FIELDS) delete item[key]
     Object.assign(item, given)
     item.respondedAt = new Date().toISOString()
 
     return undefined
   })
+  const name = SAFE_ID.test(id) ? `"${id}"` : 'one item'
+  // A delegate or a rule answered: the owner pressed nothing, so nothing is
+  // toasted, and Claude is always told, in fixed words that carry no item text.
+  if (by) {
+    if ('error' in changed) {
+      await refresh($, file)
+
+      return false
+    }
+    const who = by.kind === 'rule' ? 'A standing rule' : isPlainName(by.persona) ? `The ${by.persona} delegate` : 'The delegate'
+    void $.prompt.submit({
+      text: `${who} answered action item ${name} in the attention panel. Read the item in ${file} and act on that answer, then update the list.`,
+    })
+
+    return true
+  }
   if ('error' in changed) {
     await $.ui.toast(changed.isRefused ? changed.error : 'The action list could not be updated.')
     await refresh($, file)
 
-    return
+    return false
   }
   const word = 'response' in reply ? reply.response : 'answered'
   await $.ui.toast(hasRecommendation && 'response' in reply ? `Recommendation ${word}.` : 'Answer saved.')
@@ -427,12 +481,13 @@ async function answer(
   // reads those from the file, so nothing in the file arrives with the
   // person's authority. An id that is not a plain token is left out.
   if (isTelling) {
-    const name = SAFE_ID.test(id) ? `"${id}"` : 'one item'
     const what = hasRecommendation && 'response' in reply ? `${word} your recommendation for action item ${name}` : `${word} action item ${name}`
     void $.prompt.submit({
       text: `In the attention panel I ${what}. Read the item in ${file} and act on that answer, then update the list.`,
     })
   }
+
+  return true
 }
 
 // A press on Change: the answer comes off the item, and the pane asks again.
@@ -441,7 +496,7 @@ async function reopen($: EngineInterface, file: string, id: string): Promise<voi
   const changed = await change($, file, entries => {
     const item = entryOf(entries, id)
     if (!item || item.done) return GONE
-    for (const key of ['response', 'selected', 'note', 'respondedAt']) delete item[key]
+    for (const key of ANSWER_FIELDS) delete item[key]
 
     return undefined
   })
@@ -493,7 +548,7 @@ async function addItem($: EngineInterface, file: string, input: Record<string, u
         Boolean(old.done) ||
         (fields.recommendation !== undefined && fields.recommendation !== old.recommendation) ||
         (answer !== undefined && JSON.stringify(answer) !== JSON.stringify(readAnswer(old.answer ?? undefined)))
-      if (isAsking) for (const key of ['response', 'selected', 'note', 'respondedAt']) delete merged[key]
+      if (isAsking) for (const key of ANSWER_FIELDS) delete merged[key]
       entries[at] = merged
     }
 
@@ -530,6 +585,7 @@ export const register: Register = (on, options) => {
   const isTelling = options.tellClaude !== false
   const isInstructing = options.instructClaude !== false
   const isAutoCapturing = options.autoCapture === true
+  routing = { file, isTelling }
 
   // The open items when the turn began, and whether this turn is the mod's own
   // capture request (which must never raise another). The request is marked
@@ -587,6 +643,9 @@ export const register: Register = (on, options) => {
         isDeferred: false,
       })
     }
+    // Delegation starts first, so the items open now are known as the owner's
+    // before any routing pass can judge them. Nothing here is waited for.
+    startRouting($, routerDeps($, file, isTelling))
     // The start waits for the first read, but not for long: a slow disk or a
     // slow git must not hold the session up. The pane and the timer wait for
     // the read itself.

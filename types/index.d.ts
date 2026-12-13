@@ -94,6 +94,8 @@ export type LogEntry = {
   reasoning?: string
   durationMs?: number
   outcome?: 'answered' | 'escalated' | 'invalid' | 'timeout' | 'failed'
+  // Why a run's outcome was not an answer written to the item.
+  why?: string
   overturned?: boolean
 }
 export type DelegationView = {
