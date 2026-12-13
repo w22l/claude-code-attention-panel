@@ -1,3 +1,4 @@
+import type { ProcessRunResult } from 'claude-code'
 import { mock } from 'claude-code/testing'
 
 // The test's `on`, as the harness types it (the type itself is not exported).
@@ -49,6 +50,23 @@ export function session(on: On, initial?: string, now?: number) {
     isUnwritable: false,
     // A read waits for this: a test holds it open to stand for a slow disk.
     gate: Promise.resolve() as Promise<void>,
+    // Files other than the list, by absolute path.
+    files: {} as Record<string, string>,
+    // The mod's store, the session id, and the classifier (label it returns,
+    // whether it fails, what it was asked).
+    store: {} as Record<string, unknown>,
+    sessionId: 's1',
+    label: 'routine' as string | undefined,
+    isClassifyFailing: false,
+    classified: [] as string[],
+    // What a command run outside the mod's own git call does: argv in, result out.
+    exec: (_argv: string[], _opts?: unknown): ProcessRunResult => ({
+      exitCode: 1,
+      stdout: '',
+      stderr: '',
+      isStdoutTruncated: false,
+      isStderrTruncated: false,
+    }),
     clock: now === undefined ? mock.clock(on) : mock.clock(on, { now }),
   }
   on('command.register', () => ({ value: { command: 'attention' } }))
@@ -66,23 +84,50 @@ export function session(on: On, initial?: string, now?: number) {
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.root', () => ({ value: '/proj' }))
-  on('process.run', () => {
+  on('process.run', (_, e) => {
     world.runs += 1
 
-    return { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: world.exec([...e.argv], e.init) }
   })
   on('fs.read', async (_, e) => {
     await world.gate
-    if (world.isUnreadable || world.text === undefined || e.path !== FILE) throw new Error('ENOENT')
+    if (e.path !== FILE) {
+      const other = world.files[e.path]
+      if (other === undefined) throw new Error('ENOENT')
+
+      return { value: other }
+    }
+    if (world.isUnreadable || world.text === undefined) throw new Error('ENOENT')
 
     return { value: world.text }
   })
   on('fs.write', (_, e) => {
     if (world.isUnwritable) throw new Error('EACCES')
-    world.text = e.text
+    if (e.path === FILE) world.text = e.text
+    else world.files[e.path] = e.text
     world.writes.push(e.path)
 
     return { value: undefined }
+  })
+  on('store.get', (_, e) => ({ value: world.store[e.key] }))
+  on('store.set', (_, e) => {
+    world.store[e.key] = e.value
+
+    return { value: undefined }
+  })
+  on('store.delete', (_, e) => {
+    delete world.store[e.key]
+
+    return { value: undefined }
+  })
+  on('store.keys', () => ({ value: Object.keys(world.store) }))
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
+  on('session.id', () => ({ value: world.sessionId }))
+  on('model.classify', (_, e) => {
+    world.classified.push(e.text)
+    if (world.isClassifyFailing) throw new Error('classify failed')
+
+    return { value: world.label }
   })
   on('prompt.submit', (_, e) => {
     world.prompts.push(e.text)

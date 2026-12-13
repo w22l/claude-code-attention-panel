@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ActionItem, AnswerSpec, AnswerType, Board, Draft, Drafts } from '../types'
+import type { ActionItem, AnswerSpec, AnswerType, Board, Draft, Drafts, Reply } from '../types'
 
 const PANE = 'attention'
 const TITLE = 'Needs your attention'
@@ -433,10 +433,6 @@ function partsOf(line: string): Part[] {
 // rewritten between the drawing and the press.
 const shownOf = (item: ActionItem): string =>
   JSON.stringify([item.kind, item.title, item.detail, item.path, item.recommendation, formatOf(item)])
-
-// What the person gave as an answer: a yes or a no, the options picked, or
-// what they typed.
-type Reply = { response: 'accepted' | 'rejected' } | { selected: string[] } | { note: string }
 
 const GONE = 'That item is no longer waiting for an answer.'
 const MOVED = 'The question changed; look again.'
