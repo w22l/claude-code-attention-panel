@@ -220,7 +220,7 @@ empty multi, a "no" where the item has no negative, a text over 2,000
 characters); or the reasoning is over 600 characters. An `escalate` answer sends
 the item to the owner with the delegate's reasoning shown.
 
-**Time limit.** 300 s from the split by default, set in setup (the spike's
+**Time limit.** 300 s from the split by default (amended 2026-12-14: 600 s by default, owner's decision after a 263 s cold load), set in setup (the spike's
 150 s answer plus the 11 s start, with room for a cold model). At the limit the
 pane is closed with `--force` and the item goes to the owner, logged as timed out.
 A non-zero exit, a missing model or a cmux error does the same.

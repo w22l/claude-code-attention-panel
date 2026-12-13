@@ -345,7 +345,7 @@ test('the time limit stops the delegate the panel started', async ($, on) => {
   expect(seen).toEqual(['killed', 'ended'])
   expect(logOf(world).at(-1)).toMatchObject({ id: 'pick-db', outcome: 'timeout' })
   expect(saved(world)[0]?.response).toBeUndefined()
-  expect(argvs(calls, 'cmux').filter(argv => argv[1] === 'close-surface')).toEqual([['cmux', 'close-surface', '--surface', '7', '--force']])
+  expect(argvs(calls, 'cmux').filter(argv => argv[1] === 'close-surface')).toEqual([['cmux', 'close-surface', '--surface', 'surface:7', '--force']])
   expect((await view($)).running).toBeUndefined()
 })
 

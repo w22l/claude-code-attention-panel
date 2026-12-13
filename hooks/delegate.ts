@@ -11,6 +11,28 @@ export const INSTRUCTION =
 // opencode's policy file, in the run folder it starts in: every tool is denied.
 export const POLICY = '{"policies":[{"action":"tool.use","resource":"*","effect":"deny"}]}'
 
+const OLLAMA = 'ollama/'
+
+// The run folder's opencode.json for a model. Standalone opencode does not
+// discover local Ollama models, so an `ollama/<name>` model is declared as a
+// provider next to the policy. Any other provider gets the policy alone.
+export function runConfig(model: string): string {
+  if (!model.startsWith(OLLAMA) || model.length === OLLAMA.length) return POLICY
+  const { policies } = JSON.parse(POLICY) as { policies: unknown }
+
+  return JSON.stringify({
+    provider: {
+      ollama: {
+        npm: '@ai-sdk/openai-compatible',
+        name: 'Ollama',
+        options: { baseURL: 'http://localhost:11434/v1' },
+        models: { [model.slice(OLLAMA.length)]: {} },
+      },
+    },
+    policies,
+  })
+}
+
 const MAX_REASONING = 600
 const MAX_TEXT = 2000
 const KEEP_RUNS_MS = 7 * 24 * 60 * 60 * 1000
@@ -126,7 +148,7 @@ async function openPane($: EngineInterface, progress: string): Promise<string | 
   try {
     const split = await $.process.run(['cmux', 'new-split', 'right', '--focus', 'false', '--command', `tail -f ${quote(progress)}`], { timeoutMs: CMUX_MS })
 
-    return /^\s*OK surface:(\S+)/m.exec(split.stdout)?.[1]
+    return /^\s*OK (surface:\S+)/m.exec(split.stdout)?.[1]
   } catch {
     return undefined
   }
@@ -247,7 +269,7 @@ export async function runDelegate($: EngineInterface, input: Input): Promise<Run
     const written = {
       'persona.md': `# ${persona.name}\n\n${persona.instructions}`,
       'item.json': JSON.stringify(card, null, 2),
-      'opencode.json': POLICY,
+      'opencode.json': runConfig(persona.model),
     }
     for (const [file, text] of Object.entries(written)) await $.fs.write(`${dir}/${file}`, text)
 

@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { INSTRUCTION, POLICY, checkAnswer, runDelegate, sweepRuns } from '../hooks/delegate'
+import { INSTRUCTION, POLICY, checkAnswer, runConfig, runDelegate, sweepRuns } from '../hooks/delegate'
+import { DEFAULTS } from '../hooks/personas'
 import type { ActionItem, Persona } from '../types'
 import { fakeEngine, ran, settle, silent, streamed, unstartable } from './fake-engine'
 
@@ -37,6 +38,51 @@ const paneFake = (chunks: string[] = [`${json('B')}\n`], home?: string) => {
 
   return fake
 }
+
+const configOf = async (model: string): Promise<{ fake: ReturnType<typeof fakeEngine>; text: string }> => {
+  const fake = paneFake()
+  await runDelegate(fake.engine, { item: CHOICE, persona: { ...PERSONA, model }, timeLimitSec: 300 })
+
+  return { fake, text: fake.files[`${dirOf(fake)}/opencode.json`]! }
+}
+
+test('an ollama model is declared in the run config', async () => {
+  const { text } = await configOf('ollama/qwen4:35b-a3b-nvfp4')
+  expect(JSON.parse(text)).toEqual({
+    provider: {
+      ollama: {
+        npm: '@ai-sdk/openai-compatible',
+        name: 'Ollama',
+        options: { baseURL: 'http://localhost:11434/v1' },
+        models: { 'qwen4:35b-a3b-nvfp4': {} },
+      },
+    },
+    policies: JSON.parse(POLICY).policies,
+  })
+})
+
+test('another provider gets the policy alone', async () => {
+  const { text } = await configOf('ollama-cloud/glm-5.2:cloud')
+  expect(text).toBe(POLICY)
+})
+
+test('a model name with quotes or braces cannot break the run config', () => {
+  const name = 'a"b}{\\c'
+  const parsed = JSON.parse(runConfig(`ollama/${name}`))
+  expect(Object.keys(parsed.provider.ollama.models)).toEqual([name])
+  expect(parsed.policies).toEqual(JSON.parse(POLICY).policies)
+})
+
+test('the pane is closed by its full surface ref', async () => {
+  const fake = paneFake()
+  fake.exec = argv => (argv[1] === 'new-split' ? ran('OK surface:7 workspace:1\n') : ran())
+  await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  expect(closesOf(fake)).toEqual([['cmux', 'close-surface', '--surface', 'surface:7', '--force']])
+})
+
+test('the default time limit is 600 s', () => {
+  expect(DEFAULTS.timeLimitSec).toBe(600)
+})
 
 test('the answer comes from the stream the panel owns', async () => {
   const fake = paneFake(['Thinking...\n', `${json('B')}\n`])
@@ -92,7 +138,7 @@ test('progress is written for the pane to show', async () => {
   // The file is only ever appended to, never rewritten.
   expect(fake.written.filter(w => w.path === `${dir}/progress.log`).map(w => w.text)).toEqual([''])
   expect(splitOf(fake)?.argv).toEqual(['cmux', 'new-split', 'right', '--focus', 'false', '--command', `tail -f '${dir}/progress.log'`])
-  expect(closesOf(fake)).toEqual([['cmux', 'close-surface', '--surface', '7', '--force']])
+  expect(closesOf(fake)).toEqual([['cmux', 'close-surface', '--surface', 'surface:7', '--force']])
 })
 
 test('pieces that arrive during a slow append go out together in the next one', async () => {
@@ -187,7 +233,7 @@ test('a banner line before OK still finds the pane to close', async () => {
   const fake = paneFake()
   fake.exec = argv => (argv[1] === 'new-split' ? ran('cmux 1.2: note\nOK surface:9 workspace:1\n') : ran())
   expect((await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })).outcome).toBe('answered')
-  expect(closesOf(fake)).toEqual([['cmux', 'close-surface', '--surface', '9', '--force']])
+  expect(closesOf(fake)).toEqual([['cmux', 'close-surface', '--surface', 'surface:9', '--force']])
 })
 
 test('the time limit stops the process', async () => {
@@ -210,7 +256,7 @@ test('the time limit stops the process', async () => {
   expect(result.reply).toBeUndefined()
   // The stream is told to stop, which kills the child, and the pane is closed.
   expect(fake.stops).toBe(1)
-  expect(closesOf(fake)).toEqual([['cmux', 'close-surface', '--surface', '7', '--force']])
+  expect(closesOf(fake)).toEqual([['cmux', 'close-surface', '--surface', 'surface:7', '--force']])
 })
 
 test('a failure setting up the run still stops the child and closes nothing it did not open', async () => {
@@ -269,7 +315,8 @@ test('the spawn gets the policy and absolute paths', async () => {
   const dir = dirOf(fake)
   expect(dir.startsWith('/home/me/.claude/attention-panel/runs/pick-db-')).toBe(true)
   expect(fake.runs[0]?.argv).toEqual(['mkdir', '-p', dir])
-  expect(fake.files[`${dir}/opencode.json`]).toBe(POLICY)
+  // The default test persona's model is ollama/qwen, so its run config declares the provider.
+  expect(fake.files[`${dir}/opencode.json`]).toBe(runConfig('ollama/qwen'))
   expect(POLICY).toBe('{"policies":[{"action":"tool.use","resource":"*","effect":"deny"}]}')
   expect(fake.files[`${dir}/persona.md`]).toBe('# generalist\n\nPrefer the simple option.')
   expect(JSON.parse(fake.files[`${dir}/item.json`]!)).toEqual({

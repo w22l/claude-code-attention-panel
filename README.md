@@ -375,7 +375,8 @@ An answer of `escalate`, a timeout, a bad answer, a non-zero exit or a failure t
 
 Limits, set in setup:
 
-- Time limit: 300 seconds a run. At the limit the mod stops opencode and the item comes to you.
+- Time limit: 600 seconds a run, to leave room for a cold model load (one took 263 s). At the limit the mod stops opencode and the item comes to you.
+- For a model that is not `ollama/...` (a cloud model, say), the run config holds only the policy. That provider must already work for standalone opencode on its own. This is not verified live.
 - Budget: 20 delegated or rule answers a session. At the limit, delegation pauses and the pane shows a band with **Resume**. Resume starts the count again.
 - Three failed runs in a row also pause it, with the same band and **Resume**.
 - If opencode is not installed, delegation turns itself off and the band says so. Install opencode and set the mode again.

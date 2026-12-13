@@ -33,7 +33,7 @@ export const DEFAULTS: Settings = {
   mode: 'off',
   persona: 'generalist',
   budget: 20,
-  timeLimitSec: 300,
+  timeLimitSec: 600,
   extraReserved: [],
   standingRules: [],
   backlog: [],

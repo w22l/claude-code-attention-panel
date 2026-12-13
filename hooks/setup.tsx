@@ -259,7 +259,7 @@ async function onTest($: EngineInterface): Promise<void> {
   if (!base) return void (await setDraft($, { test: 'Test failed: no persona' }))
   const persona = { ...base, model: model ?? base.model }
   await setDraft($, { testing: '1', test: 'Testing…', error: '' })
-  const limit = positive(d['time-limit']) ?? 300
+  const limit = positive(d['time-limit']) ?? 600
   // Not waited for: presses go on while it runs.
   void (tester ? tester(persona, limit) : testModel($, persona, limit)).catch(() => undefined)
 }
