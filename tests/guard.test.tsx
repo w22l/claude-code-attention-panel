@@ -84,3 +84,14 @@ test('any tool naming the folder in file_path, path or notebook_path is refused'
   expect((await call($, { tool: 'Read', file_path: '/proj/a.ts' })).result).toBe('ran Read')
   expect((await call($, { tool: 'mcp__other__thing', path: '/proj/a' })).result).toBe('ran mcp__other__thing')
 })
+
+// Gemini G4: a relative path is not resolved against HOME, so the folder is looked for anywhere in it.
+test('G4: a relative path into the delegation files is refused', async ($, on) => {
+  open($, on)
+  await $.session.start(START)
+  for (const file_path of ['.claude/attention-panel/runs/a/run.sh', './.claude/attention-panel/runs/a/run.sh', 'x/../.Claude/Attention-Panel/a', '../me/.claude/attention-panel/a']) {
+    expect((await call($, { tool: 'Edit', file_path })).deny).toBe(DENY)
+  }
+  expect((await call($, { tool: 'Edit', file_path: 'src/attention-panel/a.ts' })).result).toBe('ran Edit')
+  expect((await call($, { tool: 'Edit', file_path: '.claude/attention-panel-x/a.ts' })).result).toBe('ran Edit')
+})

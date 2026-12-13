@@ -431,8 +431,8 @@ function cleaned(path: string, home: string | undefined): string {
   return `/${kept.join('/')}`
 }
 
-// The reason a call is refused, or undefined. Without HOME the literal
-// `/.claude/attention-panel/` segment is guarded instead of nothing.
+// The reason a call is refused, or undefined. Without HOME, and for a relative
+// path, the literal `/.claude/attention-panel/` segment is guarded instead of nothing.
 async function guardDenial($: EngineInterface, e: Record<string, unknown>): Promise<string | undefined> {
   const tool = String(e.tool)
   if (tool.startsWith(OWN_TOOLS)) return undefined
@@ -447,8 +447,11 @@ async function guardDenial($: EngineInterface, e: Record<string, unknown>): Prom
   const base = typeof home === 'string' && home.startsWith('/') ? home : undefined
   const isGuarded = (path: string): boolean => {
     const place = `${cleaned(path, base)}/`
+    // A relative path is not resolved against HOME: the segment anywhere in it is guarded.
+    const isRelative = !path.startsWith('/') && !path.startsWith('~')
+    if (base === undefined || isRelative) return place.includes(`${GUARD_SEGMENT}/`)
 
-    return base === undefined ? place.includes(`${GUARD_SEGMENT}/`) : place.startsWith(`${cleaned(base, undefined)}${GUARD_SEGMENT}/`)
+    return place.startsWith(`${cleaned(base, undefined)}${GUARD_SEGMENT}/`)
   }
 
   return paths.some(isGuarded) ? GUARD_TEXT : undefined
