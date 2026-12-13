@@ -43,10 +43,10 @@ export async function* streamed(chunks: Array<string | ProcessSpawnChunk>, code:
   return { code, signal }
 }
 
-// A child that cannot start: its first pull rejects with `why`.
-export async function* unstartable(why: string): SpawnRun {
+// A child that cannot start: its first pull rejects with `why` (and `code`, if given).
+export async function* unstartable(why: string, code?: string): SpawnRun {
   await settle()
-  throw new Error(why)
+  throw Object.assign(new Error(why), code === undefined ? {} : { code })
 }
 
 // A child that writes `chunks` and then says nothing more until it is stopped.

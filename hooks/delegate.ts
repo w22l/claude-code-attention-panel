@@ -104,7 +104,15 @@ const quote = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`
 
 const runsFolder = (home: string): string => `${home.replace(/\/+$/, '')}/.claude/attention-panel/runs`
 
-const isMissing = (error: unknown): boolean => /ENOENT/.test(String(error instanceof Error ? error.message : error))
+// A start failure that means there is no opencode to run: the code, or the
+// words the runtime uses for it ("Executable not found in $PATH").
+const isMissing = (error: unknown): boolean =>
+  (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT') ||
+  /ENOENT|not found/i.test(String(error instanceof Error ? error.message : error))
+
+// What the pane may show of the child's output: every control character but
+// newline and tab removed, so no escape sequence reaches the owner's terminal.
+const shown = (text: string): string => text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '')
 
 type Ended =
   | { kind: 'exit'; code: number | null; signal: string | null; output: string }
@@ -126,7 +134,7 @@ async function openPane($: EngineInterface, progress: string): Promise<string | 
 
 // Runs opencode as the panel's own child and reads what it writes from the
 // stream the panel holds: the answer is taken from there and nowhere else.
-// Each piece is also written to progress.log for the pane. At the time limit
+// Each piece is also appended, cleaned, to progress.log for the pane. At the time limit
 // the stream is closed, which kills the child. The pane is closed whatever happened.
 async function delegate($: EngineInterface, dir: string, model: string, limitMs: number): Promise<Ended> {
   const progress = `${dir}/progress.log`
@@ -140,50 +148,70 @@ async function delegate($: EngineInterface, dir: string, model: string, limitMs:
     env: { OPENCODE_CONFIG: `${dir}/opencode.json` },
     input: '',
   })
-  // Closing the stream early rejects its result; nothing waits on it.
-  child.result.catch(() => undefined)
   let isOver = false
-  let onLimit: () => void = () => undefined
-  const limited = new Promise<Ended>(resolve => {
-    onLimit = () => resolve({ kind: 'timeout' })
-  })
-  const limit = $.clock.after(limitMs, () => onLimit())
-  const pane = openPane($, progress)
-
-  const read = async (): Promise<Ended> => {
-    let output = ''
-    let log = ''
-    let writing = Promise.resolve()
-    for (;;) {
-      let step: IteratorResult<ProcessSpawnChunk, ProcessSpawnResult>
-      try {
-        // Pulled by hand, one piece at a time, so the time limit can cut in between.
-        step = await child.next()
-      } catch (error) {
-        if (isMissing(error)) return { kind: 'failed', why: 'opencode is not installed', isOpencodeMissing: true }
-
-        return { kind: 'failed', why: `opencode could not be run: ${String(error instanceof Error ? error.message : error)}` }
-      }
-      if (step.done) return { kind: 'exit', code: step.value.code, signal: step.value.signal, output }
-      if (isOver) continue
-      const { stream, text } = step.value
-      if (stream === 'stdout') output = (output + text).slice(-MAX_OUTPUT)
-      if (log.length < MAX_OUTPUT) {
-        log += text
-        const shown = log
-        // In order, one at a time; a write that fails is passed over.
-        writing = writing.then(() => $.fs.write(progress, shown)).catch(() => undefined)
-      }
+  let limit: { cancel: () => void } | undefined
+  let pane: Promise<string | undefined> | undefined
+  // The progress log is appended to for real (`tee -a`), so `tail -f` shows
+  // each piece once. One append at a time; pieces that come meanwhile wait
+  // and go out together in the next.
+  let waiting = ''
+  let logged = 0
+  let appending: Promise<void> | undefined
+  const drain = async (): Promise<void> => {
+    while (waiting !== '') {
+      const text = waiting
+      waiting = ''
+      await $.process.run(['tee', '-a', progress], { stdin: text, timeoutMs: CMUX_MS }).catch(() => undefined)
     }
+    appending = undefined
+  }
+  const append = (text: string): void => {
+    const clean = shown(text).slice(0, Math.max(0, MAX_OUTPUT - logged))
+    if (isOver || clean === '') return
+    logged += clean.length
+    waiting += clean
+    appending ??= drain()
   }
 
   try {
+    // Closing the stream early rejects its result; nothing waits on it.
+    child.result.catch(() => undefined)
+    let onLimit: () => void = () => undefined
+    const limited = new Promise<Ended>(resolve => {
+      onLimit = () => resolve({ kind: 'timeout' })
+    })
+    limit = $.clock.after(limitMs, () => onLimit())
+    pane = openPane($, progress)
+
+    const read = async (): Promise<Ended> => {
+      let output = ''
+      for (;;) {
+        let step: IteratorResult<ProcessSpawnChunk, ProcessSpawnResult>
+        try {
+          // Pulled by hand, one piece at a time, so the time limit can cut in between.
+          step = await child.next()
+        } catch (error) {
+          if (isMissing(error)) return { kind: 'failed', why: 'opencode is not installed', isOpencodeMissing: true }
+
+          return { kind: 'failed', why: `opencode could not be run: ${String(error instanceof Error ? error.message : error)}` }
+        }
+        if (step.done) return { kind: 'exit', code: step.value.code, signal: step.value.signal, output }
+        if (isOver) continue
+        const { stream, text } = step.value
+        // The answer is judged on stdout as it came; only the pane's copy is cleaned.
+        if (stream === 'stdout') output = (output + text).slice(-MAX_OUTPUT)
+        append(text)
+      }
+    }
+
     return await Promise.race([read(), limited])
   } finally {
+    // No piece is taken after this; what is already waiting is written before the run ends.
     isOver = true
-    limit.cancel()
+    limit?.cancel()
     // Leaving the stream kills the child; after a normal exit it does nothing.
     void child.return({ code: null, signal: null }).catch(() => undefined)
+    await appending
     const surface = await pane
     if (surface !== undefined) await $.process.run(['cmux', 'close-surface', '--surface', surface, '--force'], { timeoutMs: CMUX_MS }).catch(() => undefined)
   }

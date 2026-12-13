@@ -75,29 +75,89 @@ test('a forged answer file alone answers nothing', async () => {
   expect(result.reply).toBeUndefined()
 })
 
+// The appends to the progress log, in order: what each `tee -a` was given.
+const teesOf = (fake: ReturnType<typeof fakeEngine>) => fake.runs.filter(r => r.argv[0] === 'tee')
+
 test('progress is written for the pane to show', async () => {
   const fake = paneFake()
   fake.child = () => streamed(['Thinking', ' about it...\n', { stream: 'stderr', text: 'loading model\n' }, `${json('A')}\n`])
   const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
   expect(result.outcome).toBe('answered')
   const dir = dirOf(fake)
-  // Everything the child wrote reaches the log, in order; only stdout is judged.
-  expect(fake.files[`${dir}/progress.log`]).toBe(`Thinking about it...\nloading model\n${json('A')}\n`)
+  // Everything the child wrote is appended once, in order; only stdout is judged.
+  const tees = teesOf(fake)
+  for (const tee of tees) expect(tee.argv).toEqual(['tee', '-a', `${dir}/progress.log`])
+  expect(tees.map(t => t.init?.stdin).join('')).toBe(`Thinking about it...\nloading model\n${json('A')}\n`)
+  expect(tees.every(t => t.init?.stdin !== '')).toBe(true)
+  // The file is only ever appended to, never rewritten.
+  expect(fake.written.filter(w => w.path === `${dir}/progress.log`).map(w => w.text)).toEqual([''])
   expect(splitOf(fake)?.argv).toEqual(['cmux', 'new-split', 'right', '--focus', 'false', '--command', `tail -f '${dir}/progress.log'`])
   expect(closesOf(fake)).toEqual([['cmux', 'close-surface', '--surface', '7', '--force']])
-  // The log exists before the pane starts following it.
-  const first = fake.written.findIndex(w => w.path === `${dir}/progress.log`)
-  expect(first >= 0).toBe(true)
-  expect(fake.written[first]?.text).toBe('')
+})
+
+test('pieces that arrive during a slow append go out together in the next one', async () => {
+  const fake = paneFake()
+  const releases: Array<() => void> = []
+  let open = 0
+  fake.exec = async argv => {
+    if (argv[0] === 'cmux' && argv[1] === 'new-split') return SPLIT_OK
+    if (argv[0] !== 'tee') return ran()
+    open += 1
+    expect(open).toBe(1)
+    await new Promise<void>(resolve => releases.push(resolve))
+    open -= 1
+
+    return ran()
+  }
+  fake.child = () => streamed(['one\n', 'two\n', 'three\n', `${json('A')}\n`])
+  let isSettled = false
+  const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 }).then(result => {
+    isSettled = true
+
+    return result
+  })
+  await settle(60)
+  expect(teesOf(fake).map(t => t.init?.stdin)).toEqual(['one\n'])
+  // The run does not end while an append is still being written.
+  expect(isSettled).toBe(false)
+  releases.shift()!()
+  await settle(60)
+  expect(teesOf(fake).map(t => t.init?.stdin)).toEqual(['one\n', `two\nthree\n${json('A')}\n`])
+  releases.shift()!()
+  expect((await running).outcome).toBe('answered')
+  expect(open).toBe(0)
+})
+
+test('nothing is appended after the run ends', async () => {
+  const fake = paneFake()
+  fake.child = () => silent(['Thinking...\n'])
+  const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 60 })
+  await fake.clock.advance(60_000)
+  expect((await running).outcome).toBe('timeout')
+  const count = teesOf(fake).length
+  expect(count).toBe(1)
+  await fake.clock.advance(10_000)
+  expect(teesOf(fake).length).toBe(count)
+})
+
+test('control characters never reach the pane, and the answer still parses', async () => {
+  const fake = paneFake()
+  const hostile = '\x1b]52;c;ZXZpbA==\x07\x1b[31mred\x1b[0m\x1b]0;title\x07\r\x00\x9b2J'
+  fake.child = () => streamed([`${hostile}\tok\n`, { stream: 'stderr', text: '\x1bcbell\x07\n' }, `${json('A')}\n`])
+  const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  expect(result.outcome).toBe('answered')
+  expect(result.reply).toEqual({ selected: ['A'] })
+  const shown = teesOf(fake).map(t => t.init?.stdin).join('')
+  expect(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(shown)).toBe(false)
+  expect(shown).toBe(`]52;c;ZXZpbA==[31mred[0m]0;title2J\tok\ncbell\n${json('A')}\n`)
 })
 
 test('a progress log that cannot be written does not stop the run', async () => {
   const fake = paneFake()
-  const write = fake.engine.fs.write
-  ;(fake.engine.fs as { write: typeof write }).write = async (path, text) => {
-    if (path.endsWith('/progress.log')) throw new Error('EACCES')
+  fake.exec = argv => {
+    if (argv[0] === 'tee') throw new Error('EACCES')
 
-    return write(path, text)
+    return argv[0] === 'cmux' && argv[1] === 'new-split' ? SPLIT_OK : ran()
   }
   const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
   expect(result.outcome).toBe('answered')
@@ -153,6 +213,19 @@ test('the time limit stops the process', async () => {
   expect(closesOf(fake)).toEqual([['cmux', 'close-surface', '--surface', '7', '--force']])
 })
 
+test('a failure setting up the run still stops the child and closes nothing it did not open', async () => {
+  const fake = paneFake()
+  ;(fake.engine.clock as { after: unknown }).after = () => {
+    throw new Error('no timers')
+  }
+  const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  expect(result.outcome).toBe('failed')
+  expect(fake.spawns.length).toBe(1)
+  expect(fake.stops).toBe(1)
+  expect(splitOf(fake)).toBeUndefined()
+  expect(closesOf(fake)).toEqual([])
+})
+
 test('a missing opencode is reported', async () => {
   const fake = paneFake()
   fake.child = () => unstartable('spawn opencode ENOENT')
@@ -160,6 +233,16 @@ test('a missing opencode is reported', async () => {
   expect(result.outcome).toBe('failed')
   expect(result.isOpencodeMissing).toBe(true)
   expect(closesOf(fake).length).toBe(1)
+
+  for (const why of ['Executable not found in $PATH: "opencode"', 'opencode: command not found']) {
+    const named = paneFake()
+    named.child = () => unstartable(why)
+    expect((await runDelegate(named.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })).isOpencodeMissing).toBe(true)
+  }
+  // An error that carries the code but says something else.
+  const coded = paneFake()
+  coded.child = () => unstartable('spawn failed', 'ENOENT')
+  expect((await runDelegate(coded.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })).isOpencodeMissing).toBe(true)
 
   const other = paneFake()
   other.child = () => unstartable('EACCES: permission denied')
