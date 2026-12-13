@@ -280,3 +280,21 @@ test('the ring starts on the first unanswered item', () => {
   expect(startKeyOf([])).toBeUndefined()
   expect(startKeyOf([only, answered])).toBe('change:z')
 })
+
+test('space is reserved only while the pane has the keyboard, and never on mobile', async ($, on) => {
+  session(on, list(A, B))
+  await $.session.start(START)
+  const framed = async (ui: { findAll: (q: { type: string }) => Promise<Array<{ props: Record<string, unknown> }>> }) =>
+    (await ui.findAll({ type: 'Box' })).filter(box => box.props.borderStyle !== undefined || box.props.padding === 1).length
+
+  const ui = await $.ui.mount(PANE)
+  await moveTo($, 'yes:a')
+  expect(await framed(ui)).toBe(0)
+  await ui.redraw(KEYS.props)
+  expect(await framed(ui)).toBe(2)
+  await ui.unmount()
+
+  const phone = await $.ui.mount({ ...KEYS, surface: 'mobile' })
+  expect(await framed(phone)).toBe(0)
+  await phone.unmount()
+})

@@ -412,6 +412,12 @@ const toggle = ($: EngineInterface, id: string, format: Format, label: string): 
     return { ...all, [id]: { ...all[id], picked: now.includes(label) ? now.filter(one => one !== label) : [...now, label] } }
   })
 
+// Moves the ring to a control of the pane. Not awaited: the engine waits for the next drawing,
+// and a ring that cannot move changes nothing else. The kit cannot observe it (a live check).
+const ringTo = ($: EngineInterface, key: string): void => {
+  void $.ui.focus({ requestId: PANE, key }).catch(() => undefined)
+}
+
 const setDraft = ($: EngineInterface, id: string, draft: Draft): Promise<unknown> =>
   update($, drafts, all => ({ ...all, [id]: { ...all[id], ...draft } }))
 
@@ -904,6 +910,8 @@ export const register: Register = (on, options) => {
                   {...keyed(item, String(index + 1))}
                   onPress={() => {
                     void toggle($, item.id, format, label)
+                    // Unticking the last option removes Submit: the ring must not be left on it.
+                    if (picked.length === 1 && picked[0] === label) ringTo($, `pick:${item.id}:${index}`)
                   }}
                 />
               ))}
@@ -934,6 +942,7 @@ export const register: Register = (on, options) => {
                 {...keyed(item, 'r')}
                 onPress={() => {
                   void setDraft($, item.id, { isReplying: true })
+                  ringTo($, `note:${item.id}`)
                 }}
               />
             )}
@@ -953,6 +962,7 @@ export const register: Register = (on, options) => {
                   label="Cancel"
                   onPress={() => {
                     void setDraft($, item.id, { isReplying: false })
+                    ringTo($, `reply:${item.id}`)
                   }}
                 />
               </Box>
@@ -1051,7 +1061,7 @@ export const register: Register = (on, options) => {
                 {LABEL[group]} ({items.length})
               </Text>
               {items.map(item => (
-                <Box flexDirection="row" {...(held === item ? { borderStyle: 'round', borderColor: 'claude' as const } : { padding: 1 })}>
+                <Box flexDirection="row" {...(!hasKeyboard ? {} : held === item ? { borderStyle: 'round', borderColor: 'claude' as const } : { padding: 1 })}>
                   <Box width={gutter} flexShrink={0}>
                     <Text color={TINT[group]}>{numberOf.get(item)}.</Text>
                   </Box>
