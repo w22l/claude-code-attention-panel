@@ -1,0 +1,143 @@
+import { expect, test } from 'claude-code/testing'
+
+import {
+  DEFAULTS,
+  DEFAULT_MODEL,
+  STARTERS,
+  claimLock,
+  deletePersona,
+  isPlainName,
+  loadPersonas,
+  loadSettings,
+  personaFrom,
+  savePersona,
+  saveSettings,
+} from '../hooks/personas'
+import { fakeEngine, fakeStore } from './fake-engine'
+
+test('settings start at the defaults', async () => {
+  const { engine } = fakeEngine()
+  const s = await loadSettings(engine, '/a')
+  expect(s.mode).toBe('off')
+  expect(s.persona).toBe('generalist')
+  expect(s.budget).toBe(20)
+  expect(s.timeLimitSec).toBe(300)
+  expect(s.extraReserved).toEqual([])
+  expect(s.standingRules).toEqual([])
+  expect(s).toEqual(DEFAULTS)
+})
+
+test('settings are kept per project', async () => {
+  const { engine } = fakeEngine()
+  await saveSettings(engine, '/a', { ...DEFAULTS, mode: 'partial', budget: 5 })
+  expect((await loadSettings(engine, '/a')).mode).toBe('partial')
+  expect((await loadSettings(engine, '/a')).budget).toBe(5)
+  expect((await loadSettings(engine, '/b')).mode).toBe('off')
+})
+
+test('a hand-edited store is sanitised, and the floor cannot be removed', async () => {
+  const fake = fakeEngine()
+  await fake.store.set('settings:/a', {
+    mode: 'everything',
+    persona: 7,
+    budget: -3,
+    timeLimitSec: 1.5,
+    extraReserved: ['security', 'bogus', 42, 'security'],
+    standingRules: 'nope',
+    backlog: { a: 1 },
+    ownerOnly: ['x', 3],
+  })
+  const s = await loadSettings(fake.engine, '/a')
+  expect(s.mode).toBe('off')
+  expect(s.persona).toBe('generalist')
+  expect(s.budget).toBe(20)
+  expect(s.timeLimitSec).toBe(300)
+  expect(s.extraReserved).toEqual(['security'])
+  expect(s.standingRules).toEqual([])
+  expect(s.backlog).toEqual([])
+  expect(s.ownerOnly).toEqual(['x'])
+  await fake.store.set('settings:/a', null)
+  expect(await loadSettings(fake.engine, '/a')).toEqual(DEFAULTS)
+  await fake.store.set('settings:/a', ['x'])
+  expect(await loadSettings(fake.engine, '/a')).toEqual(DEFAULTS)
+})
+
+test('the three starters are there on first use', async () => {
+  const { engine } = fakeEngine()
+  const list = await loadPersonas(engine)
+  expect(list.map((p) => p.name)).toEqual(['aec-expert', 'ma-banker', 'generalist'])
+  expect(list.every((p) => p.model === DEFAULT_MODEL && p.instructions.length > 20)).toBe(true)
+  expect(STARTERS.length).toBe(3)
+})
+
+test('personas are saved, replaced by name, and deleted', async () => {
+  const { engine } = fakeEngine()
+  const p = personaFrom({ name: 'mine', field: 'law', values: 'care', escalate: 'filings' })
+  await savePersona(engine, p)
+  await savePersona(engine, { ...p, description: 'changed' })
+  const list = await loadPersonas(engine)
+  expect(list.filter((x) => x.name === 'mine')).toEqual([{ ...p, description: 'changed' }])
+  expect(list.length).toBe(4)
+  await deletePersona(engine, 'mine')
+  expect((await loadPersonas(engine)).map((x) => x.name)).toEqual(['aec-expert', 'ma-banker', 'generalist'])
+})
+
+test('a persona with a quote or a space in its name is refused', async () => {
+  const { engine } = fakeEngine()
+  const base = personaFrom({ name: 'ok', field: 'f', values: 'v', escalate: 'e' })
+  for (const name of ['a b', 'a"b', "a'b", '', 'x'.repeat(65), 'a/b']) {
+    expect(isPlainName(name)).toBe(false)
+    await expect(savePersona(engine, { ...base, name })).rejects.toThrow()
+  }
+  expect(isPlainName('aec-expert')).toBe(true)
+  expect((await loadPersonas(engine)).length).toBe(3)
+})
+
+test('a malformed stored persona list falls back to the starters', async () => {
+  const fake = fakeEngine()
+  await fake.store.set('personas', [{ name: 'a b', model: 'm', description: 'd', instructions: 'i' }, 5, null])
+  expect((await loadPersonas(fake.engine)).map((p) => p.name)).toEqual(['aec-expert', 'ma-banker', 'generalist'])
+  await fake.store.set('personas', 'junk')
+  expect((await loadPersonas(fake.engine)).length).toBe(3)
+})
+
+test('personaFrom fills the template', () => {
+  const p = personaFrom({ name: 'eng', field: 'structural engineering', values: 'safety', escalate: 'stamped drawings' })
+  expect(p).toEqual({
+    name: 'eng',
+    model: DEFAULT_MODEL,
+    description: 'structural engineering expert',
+    instructions:
+      'You are an expert in structural engineering. You care most about safety. Always answer "escalate" when the question involves stamped drawings, or when the item lacks the facts to decide.',
+  })
+  expect(personaFrom({ name: 'eng', field: 'f', values: 'v', escalate: 'e', model: 'x/y' }).model).toBe('x/y')
+})
+
+test('one session holds the lock, a stale one is taken over', async () => {
+  const store = fakeStore()
+  const s1 = fakeEngine(undefined, { store, sessionId: 's1' }).engine
+  const s2 = fakeEngine(undefined, { store, sessionId: 's2' }).engine
+  expect(await claimLock(s1, '/a', 0)).toBe(true)
+  expect(await claimLock(s1, '/a', 5000)).toBe(true)
+  expect(await claimLock(s2, '/a', 10000)).toBe(false)
+  expect(await claimLock(s2, '/a', 31000)).toBe(false) // s1 renewed at 5000
+  expect(await claimLock(s2, '/b', 10000)).toBe(true) // another project
+})
+
+test('a stale lock is taken over and the old holder is refused', async () => {
+  const store = fakeStore()
+  const s1 = fakeEngine(undefined, { store, sessionId: 's1' }).engine
+  const s2 = fakeEngine(undefined, { store, sessionId: 's2' }).engine
+  expect(await claimLock(s1, '/a', 0)).toBe(true)
+  expect(await claimLock(s2, '/a', 10000)).toBe(false)
+  expect(await claimLock(s2, '/a', 31000)).toBe(true)
+  expect(await claimLock(s1, '/a', 32000)).toBe(false)
+  expect(await store.get('lock:/a')).toEqual({ session: 's2', at: 31000 })
+})
+
+test('a damaged lock record is treated as absent', async () => {
+  const store = fakeStore()
+  const s1 = fakeEngine(undefined, { store, sessionId: 's1' }).engine
+  await store.set('lock:/a', 'junk')
+  expect(await claimLock(s1, '/a', 100)).toBe(true)
+})
