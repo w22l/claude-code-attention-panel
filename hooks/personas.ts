@@ -44,6 +44,32 @@ export const DEFAULTS: Settings = {
 const PLAIN_NAME = /^[A-Za-z0-9._-]{1,64}$/
 export const isPlainName = (name: string): boolean => typeof name === 'string' && PLAIN_NAME.test(name)
 
+// An opencode model id: plain characters only, since it reaches a shell command line.
+const MODEL_ID = /^[A-Za-z0-9._:/@-]{1,100}$/
+export const isModelId = (m: unknown): m is string => typeof m === 'string' && MODEL_ID.test(m)
+
+const ANSWER_TYPES = ['confirm', 'choice', 'multi', 'text']
+const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string')
+
+function isReply(r: unknown): boolean {
+  if (!isRecord(r)) return false
+  const keys = Object.keys(r)
+  if (keys.length !== 1) return false
+  if ('response' in r) return r.response === 'accepted' || r.response === 'rejected'
+  if ('selected' in r) return isStringArray(r.selected) && r.selected.length > 0
+  if ('note' in r) return typeof r.note === 'string' && r.note.length > 0
+
+  return false
+}
+
+const isRule = (r: unknown): r is StandingRule =>
+  isRecord(r) &&
+  typeof r.title === 'string' &&
+  ANSWER_TYPES.includes(r.type as string) &&
+  (r.detail === undefined || typeof r.detail === 'string') &&
+  (r.options === undefined || isStringArray(r.options)) &&
+  isReply(r.reply)
+
 const MODES: readonly Mode[] = ['off', 'partial', 'full']
 const CATEGORIES: readonly Category[] = [
   'credentials',
@@ -69,9 +95,7 @@ function sanitise(raw: unknown): Settings {
     ? [...new Set(raw.extraReserved.filter((c): c is Category => CATEGORIES.includes(c as Category)))]
     : []
   const rules = Array.isArray(raw.standingRules)
-    ? raw.standingRules.filter(
-        (r): r is StandingRule => isRecord(r) && typeof r.title === 'string' && isRecord(r.reply) && typeof r.type === 'string',
-      )
+    ? raw.standingRules.filter(isRule)
     : []
 
   return {
@@ -98,7 +122,7 @@ const isPersona = (p: unknown): p is Persona =>
   isRecord(p) &&
   typeof p.name === 'string' &&
   isPlainName(p.name) &&
-  typeof p.model === 'string' &&
+  isModelId(p.model) &&
   typeof p.description === 'string' &&
   typeof p.instructions === 'string'
 
@@ -112,6 +136,7 @@ export async function loadPersonas($: EngineInterface): Promise<Persona[]> {
 
 export async function savePersona($: EngineInterface, p: Persona): Promise<void> {
   if (!isPlainName(p.name)) throw new Error('A persona name may use letters, digits, dot, dash and underscore only.')
+  if (!isModelId(p.model)) throw new Error('A model id may use letters, digits and . _ : / @ - only.')
   const list = await loadPersonas($)
   const at = list.findIndex((x) => x.name === p.name)
   if (at >= 0) list[at] = p
@@ -128,9 +153,12 @@ export async function deletePersona($: EngineInterface, name: string): Promise<v
 }
 
 export function personaFrom(a: { name: string; field: string; values: string; escalate: string; model?: string }): Persona {
+  const model = a.model === undefined ? DEFAULT_MODEL : a.model
+  if (!isModelId(model)) throw new Error('A model id may use letters, digits and . _ : / @ - only.')
+
   return {
     name: a.name,
-    model: a.model || DEFAULT_MODEL,
+    model,
     description: `${a.field} expert`,
     instructions: `You are an expert in ${a.field}. You care most about ${a.values}. Always answer "escalate" when the question involves ${a.escalate}, or when the item lacks the facts to decide.`,
   }

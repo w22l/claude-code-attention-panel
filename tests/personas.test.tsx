@@ -141,3 +141,38 @@ test('a damaged lock record is treated as absent', async () => {
   await store.set('lock:/a', 'junk')
   expect(await claimLock(s1, '/a', 100)).toBe(true)
 })
+
+test('a persona with an unsafe model is dropped on load and refused on save', async () => {
+  const fake = fakeEngine()
+  const good = personaFrom({ name: 'good', field: 'f', values: 'v', escalate: 'e', model: 'ollama/qwen4:35b-a3b-nvfp4' })
+  for (const model of ['x" ; rm -rf ~ #', 'has space', '', "a'b", 'm'.repeat(101), 'a$(b)']) {
+    await fake.store.set('personas', [{ ...good, name: 'bad', model }, good])
+    expect((await loadPersonas(fake.engine)).map((p) => p.name)).toEqual(['good'])
+    await expect(savePersona(fake.engine, { ...good, model })).rejects.toThrow()
+    expect(() => personaFrom({ name: 'n', field: 'f', values: 'v', escalate: 'e', model: model || 'x y' })).toThrow()
+  }
+})
+
+test('standing rules are validated deeply, bad ones dropped', async () => {
+  const fake = fakeEngine()
+  const ok = { title: 'ok', type: 'confirm', reply: { response: 'accepted' } }
+  const good2 = { title: 'g2', detail: 'd', type: 'choice', options: ['a', 'b'], reply: { selected: ['a'] } }
+  const good3 = { title: 'g3', type: 'text', reply: { note: 'fine' } }
+  const bad = [
+    { title: 'a', type: 'bogus', reply: { response: 'accepted' } },
+    { title: 'b', type: 'confirm', reply: { response: 'maybe' } },
+    { title: 'c', type: 'choice', reply: { selected: [] } },
+    { title: 'd', type: 'choice', reply: { selected: [1] } },
+    { title: 'e', type: 'text', reply: { note: '' } },
+    { title: 'f', type: 'text', reply: { note: 'x', response: 'accepted' } },
+    { title: 'g', type: 'text', reply: {} },
+    { title: 'h', type: 'text', detail: 5, reply: { note: 'x' } },
+    { title: 'i', type: 'choice', options: ['a', 3], reply: { selected: ['a'] } },
+    { title: 'j', type: 'choice', options: 'a', reply: { selected: ['a'] } },
+    { title: 7, type: 'text', reply: { note: 'x' } },
+    null,
+    'str',
+  ]
+  await fake.store.set('settings:/a', { standingRules: [bad[0], ok, ...bad.slice(1), good2, good3] })
+  expect((await loadSettings(fake.engine, '/a')).standingRules).toEqual([ok, good2, good3])
+})
