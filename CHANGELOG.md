@@ -16,7 +16,18 @@ Delegated answers. A separate AI agent, under a persona you choose, can answer r
 - A guard that refuses Claude's file tools and shell commands naming the delegation files. It is a guard against mistakes, not a sandbox: Claude runs as your user, so a deliberate attempt is not prevented. On opencode 2.5.1 the policy does not block its "Code Mode" tool. Cloud models send the item text to the provider. One session per project delegates.
 - The mod is now several files in `hooks/` instead of one.
 - Live-test fixes: the run config now declares an `ollama/` model for standalone opencode (which does not find local models itself), the progress pane is closed by its full `surface:<n>` ref, and the default time limit is 600 s (a cold model took 263 s).
-- 217 tests in all; every 0.5.0 test still passes.
+- 234 tests in all; every 0.5.0 and 0.5.1 test still passes.
+
+## 0.5.1
+
+Answer from the keyboard.
+
+- `/attention` asks for the keyboard for the pane, starting on the first unanswered item (it is refused while you are typing in the prompt or a dialog is open).
+- The item that has the keyboard shows `▶` and a border; while the pane has the keyboard the other items get matching padding so nothing shifts, and without it the layout is as before.
+- Keys act only on that item: `y` / `n` for yes and no, `1`-`8` for options in order (pick, or tick on a several-at-once item), `s` to send ticks, `r` for Reply…. Enter presses the focused button or sends a field; Tab moves through the controls; Shift+Tab goes back where your terminal supports it.
+- The hint line shows only the keys that item has right now. There are no shortcuts while a reply field is open, and none on mobile.
+- One limit: moving the keyboard to the first item on `/attention`, into the reply field after `r` and back on Cancel, and off a removed control could not be checked by the tests. Check them in a live session.
+- 75 tests in all, all passing.
 
 ## 0.5.0
 

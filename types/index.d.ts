@@ -121,6 +121,8 @@ declare module 'claude-code' {
       setup: Shaped<SetupView>
       // Whether the pane shows the decision log in place of the list.
       logView: Shaped<boolean>
+      // The item whose control holds the keyboard ring, if any.
+      focused: Shaped<string | null>
     }
   }
 }
