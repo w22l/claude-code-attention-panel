@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { ActionItem, DelegationView, LogEntry, Persona, Reply, Settings, Verdict } from '../types'
+import type { ActionItem, DelegationView, LogEntry, Persona, Reply, Settings, StandingRule, Verdict } from '../types'
 import { runDelegate, sweepRuns } from './delegate'
 import { formatOf } from './format'
 import { fingerprint, judge } from './gate'
@@ -176,6 +176,19 @@ async function verdictFor($: EngineInterface, item: ActionItem, root: string, se
   return judge($, item, root, settings.mode, settings.extraReserved)
 }
 
+// The rule that matches the item in all four of title, detail, type and options (in order).
+function ruleFor(item: ActionItem, rules: StandingRule[]): StandingRule | undefined {
+  const format = formatOf(item)
+
+  return rules.find(
+    rule =>
+      rule.title === item.title &&
+      rule.detail === item.detail &&
+      rule.type === format.type &&
+      JSON.stringify(rule.options ?? []) === JSON.stringify(format.options),
+  )
+}
+
 async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
   if (!isReady) await init($, deps)
   if (!isReady) return
@@ -221,6 +234,16 @@ async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
 
       return true
     })
+    // A standing rule answers only what the gate would have sent to the delegate, and only while it has budget.
+    const rule = verdict.route === 'delegate' && !pausedBy ? ruleFor(item, settings.standingRules) : undefined
+    // The answer is refused when the reply does not fit the item as it is now; then the delegate has it.
+    if (rule && (await deps.answer(item.id, deps.shownOf(item), rule.reply, { kind: 'rule' }).catch(() => false))) {
+      delete reasons[item.id]
+      count += 1
+      if (count >= settings.budget) pausedBy = 'budget'
+      await note($, root, { id: item.id, title: item.title, route: 'rule', answer: rule.reply })
+      continue
+    }
     await note($, root, { id: item.id, title: item.title, route: verdict.route, reason: verdict.reason, hits: verdict.hits, ...(verdict.label ? { label: verdict.label } : {}) })
     const at = queue.findIndex(job => job.id === item.id)
     if (at !== -1) queue.splice(at, 1)

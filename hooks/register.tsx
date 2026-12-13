@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ActionItem, AnswerSpec, AnswerType, Board, DelegationView, Draft, Drafts, Reply } from '../types'
+import type { ActionItem, AnswerSpec, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, formatOf, isEntry, readAnswer, text } from './format'
 import { markOverturned } from './log'
 import { DEFAULTS, isPlainName, loadSettings, saveSettings } from './personas'
@@ -565,6 +565,43 @@ async function overturn($: EngineInterface, file: string, id: string): Promise<v
   })
 }
 
+// The owner's answer on an item, as a reply a rule can give; undefined when it has none.
+function replyOf(item: ActionItem): Reply | undefined {
+  if (item.note !== undefined) return { note: item.note }
+  if (item.selected !== undefined) return { selected: item.selected }
+  if (item.response === 'accepted' || item.response === 'rejected') return { response: item.response }
+
+  return undefined
+}
+
+// A press on "Always answer this way": the item's question and the owner's answer
+// become a standing rule; one rule per question, the newest answer standing.
+async function saveRule($: EngineInterface, item: ActionItem): Promise<void> {
+  const reply = replyOf(item)
+  const format = formatOf(item)
+  if (!reply || format.type === 'none' || format.isClosing) return
+  const rule: StandingRule = {
+    title: item.title,
+    ...(item.detail === undefined ? {} : { detail: item.detail }),
+    type: format.type,
+    ...(format.options.length > 0 ? { options: format.options } : {}),
+    reply,
+  }
+  try {
+    const root = await projectRoot($)
+    const settings = await loadSettings($, root)
+    const same = (one: StandingRule) =>
+      one.title === rule.title &&
+      one.detail === rule.detail &&
+      one.type === rule.type &&
+      JSON.stringify(one.options ?? []) === JSON.stringify(rule.options ?? [])
+    await saveSettings($, root, { ...settings, standingRules: [...settings.standingRules.filter(one => !same(one)), rule] })
+    await $.ui.toast('Standing rule saved.')
+  } catch {
+    await $.ui.toast('The standing rule could not be saved.')
+  }
+}
+
 async function addItem($: EngineInterface, file: string, input: Record<string, unknown>): Promise<{ result: string; isError?: true }> {
   const id = text(input.id)
   const title = text(input.title)
@@ -964,6 +1001,15 @@ export const register: Register = (on, options) => {
                 void inTurn(() => reopen($, file, item.id))
               }}
             />
+            {!isDelegated && dv.mode !== 'off' && (
+              <Button
+                key={`always:${item.id}`}
+                label="Always answer this way"
+                onPress={() => {
+                  void saveRule($, item)
+                }}
+              />
+            )}
             {isDelegated && (
               <Button
                 key={`overturn:${item.id}`}
