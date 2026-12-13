@@ -8,7 +8,7 @@ import { formatOf, isEntry } from './format'
 export const INSTRUCTION =
   'Answer the question in item.json as the persona in persona.md. Use only what those two files say. Reply with one line of JSON and nothing else: {"answer": ..., "reasoning": "..."}. For answer type confirm, answer "yes" or "no". For choice, one option exactly as written. For multi, a list of options exactly as written. For text, a string. If you cannot answer well, answer "escalate". Keep reasoning to two sentences.'
 
-// opencode's policy file, in the run folder it starts in: every tool is denied.
+// The deny-all policy, passed to opencode inline: every tool is denied.
 export const POLICY = '{"policies":[{"action":"tool.use","resource":"*","effect":"deny"}]}'
 
 const OLLAMA = 'ollama/'
