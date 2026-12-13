@@ -105,12 +105,13 @@ const runsFolder = (home: string): string => `${home.replace(/\/+$/, '')}/.claud
 
 const isMissing = (error: unknown): boolean => /ENOENT/.test(String(error instanceof Error ? error.message : error))
 
-// The pane's command line, as the shell cmux starts reads it. Every value is quoted.
+// The pane's script, handed to `sh -c` whole (there is no script file on disk
+// for anything to rewrite). Every value is quoted.
 // opencode runs standalone, with the policy named in OPENCODE_CONFIG: the
 // background service ignores that variable, and may be told to skip the folder's config.
 const script = (dir: string, model: string, persona: string, item: string): string =>
   `cd ${quote(dir)} && OPENCODE_CONFIG=${quote(`${dir}/opencode.json`)} opencode run --standalone -m ${quote(model)} --file ${quote(persona)} --file ${quote(item)} ${quote(INSTRUCTION)}` +
-  ` > ${quote(`${dir}/answer.txt`)} 2>${quote(`${dir}/error.txt`)}; echo $? > ${quote(`${dir}/exit.txt`)}\n`
+  ` > ${quote(`${dir}/answer.txt`)} 2>${quote(`${dir}/error.txt`)}; echo $? > ${quote(`${dir}/exit.txt`)}`
 
 type Ended = { kind: 'exit'; code: number; output: string; error: string } | { kind: 'timeout' } | { kind: 'failed'; why: string }
 
@@ -118,10 +119,10 @@ type Ended = { kind: 'exit'; code: number; output: string; error: string } | { k
 // on exit, or by force at the time limit. Undefined when cmux could not open a
 // pane, so the run goes headless. A split that exited 0 with no OK line may
 // have opened a pane anyway: that is a failure, never a second run.
-async function inPane($: EngineInterface, dir: string, limitMs: number): Promise<Ended | undefined> {
+async function inPane($: EngineInterface, dir: string, command: string, limitMs: number): Promise<Ended | undefined> {
   let split: Awaited<ReturnType<EngineInterface['process']['run']>>
   try {
-    split = await $.process.run(['cmux', 'new-split', 'right', '--focus', 'false', '--command', `sh ${quote(`${dir}/run.sh`)}`])
+    split = await $.process.run(['cmux', 'new-split', 'right', '--focus', 'false', '--command', `sh -c ${quote(command)}`])
   } catch {
     return undefined
   }
@@ -210,13 +211,19 @@ export async function runDelegate($: EngineInterface, input: Input): Promise<Run
     if (made.exitCode !== 0) return await failed(`the run folder could not be made: ${made.stderr.trim()}`)
     const format = formatOf(item)
     const card = { title: item.title, detail: item.detail, recommendation: item.recommendation, answer_type: format.type, options: format.options }
-    await $.fs.write(`${dir}/persona.md`, `# ${persona.name}\n\n${persona.instructions}`)
-    await $.fs.write(`${dir}/item.json`, JSON.stringify(card, null, 2))
-    await $.fs.write(`${dir}/opencode.json`, POLICY)
-    await $.fs.write(`${dir}/run.sh`, script(dir, persona.model, `${dir}/persona.md`, `${dir}/item.json`))
+    // The exact text of the run files, kept here: they are read back after the
+    // run, and any difference means something changed them while it ran.
+    // Residual: a policy file changed during the ~11 s the pane takes to start
+    // could let that one run use tools; its answer is still discarded below.
+    const written = {
+      'persona.md': `# ${persona.name}\n\n${persona.instructions}`,
+      'item.json': JSON.stringify(card, null, 2),
+      'opencode.json': POLICY,
+    }
+    for (const [file, text] of Object.entries(written)) await $.fs.write(`${dir}/${file}`, text)
 
     const limitMs = Math.max(1, timeLimitSec) * 1000
-    const ended = (await inPane($, dir, limitMs)) ?? (await headless($, dir, persona.model, limitMs))
+    const ended = (await inPane($, dir, script(dir, persona.model, `${dir}/persona.md`, `${dir}/item.json`), limitMs)) ?? (await headless($, dir, persona.model, limitMs))
     if (ended.kind === 'timeout') return { outcome: 'timeout', why: `no answer within ${timeLimitSec} s`, durationMs: await since() }
     if (ended.kind === 'failed') return await failed(ended.why)
     if (ended.code !== 0) {
@@ -224,6 +231,9 @@ export async function runDelegate($: EngineInterface, input: Input): Promise<Run
       const why = isOpencodeMissing ? 'opencode is not installed' : `opencode stopped with exit code ${ended.code}`
 
       return await failed(why, isOpencodeMissing)
+    }
+    for (const [file, text] of Object.entries(written)) {
+      if ((await $.fs.read(`${dir}/${file}`).catch(() => undefined)) !== text) return { outcome: 'invalid', why: 'run files changed', durationMs: await since() }
     }
     const checked = checkAnswer(ended.output, item)
     const durationMs = await since()

@@ -24,6 +24,16 @@ const dirOf = (fake: ReturnType<typeof fakeEngine>): string => {
   return mkdir.argv[mkdir.argv.length - 1]!
 }
 
+const quoteSh = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`
+
+// The script the pane runs: what sh -c is given in the split's --command.
+const innerOf = (fake: ReturnType<typeof fakeEngine>): string => {
+  const command = fake.runs.find(r => r.argv[1] === 'new-split')!.argv[6]!
+  const wrapped = /^sh -c '(.*)'$/s.exec(command)![1]!
+
+  return wrapped.replaceAll("'\\''", "'")
+}
+
 // A fake whose cmux split succeeds; other commands succeed with no output.
 const paneFake = (home?: string) => {
   const fake = fakeEngine(undefined, home === undefined ? {} : { home })
@@ -70,7 +80,7 @@ test('the policy file and absolute paths are always handed over', async () => {
     answer_type: 'choice',
     options: ['A', 'B', 'C'],
   })
-  const sh = fake.files[`${dir}/run.sh`]!
+  const sh = innerOf(fake)
   const files = [...sh.matchAll(/--file '([^']*)'/g)].map(m => m[1]!)
   expect(files).toEqual([`${dir}/persona.md`, `${dir}/item.json`])
   for (const path of files) expect(path.startsWith('/home/me/')).toBe(true)
@@ -78,7 +88,9 @@ test('the policy file and absolute paths are always handed over', async () => {
   expect(sh).toContain(`> '${dir}/answer.txt' 2>'${dir}/error.txt'; echo $? > '${dir}/exit.txt'`)
   expect(sh).toContain(`'${INSTRUCTION}'`)
   const split = fake.runs.find(r => r.argv[1] === 'new-split')
-  expect(split?.argv).toEqual(['cmux', 'new-split', 'right', '--focus', 'false', '--command', `sh '${dir}/run.sh'`])
+  expect(split?.argv.slice(0, 6)).toEqual(['cmux', 'new-split', 'right', '--focus', 'false', '--command'])
+  expect(split?.argv[6]).toBe(`sh -c ${quoteSh(sh)}`)
+  expect(fake.files[`${dir}/run.sh`]).toBeUndefined()
   finish(fake, json('A'))
   await fake.clock.advance(2000)
   expect((await running).outcome).toBe('answered')
@@ -93,12 +105,12 @@ test('a quote in the id or model cannot break the pane command', async () => {
   const name = dir.slice(dir.lastIndexOf('/') + 1)
   expect(name.startsWith('a_b_c-')).toBe(true)
   expect(name).toMatch(/^[A-Za-z0-9_-]+$/)
-  const sh = fake.files[`${dir}/run.sh`]!
+  const sh = innerOf(fake)
   expect(sh).toContain(`-m 'x'\\''y'`)
   const quoted = `'/Users/o'\\''neil smith/.claude/attention-panel/runs/${name}`
   expect(sh.startsWith(`cd ${quoted}' && `)).toBe(true)
   const split = fake.runs.find(r => r.argv[1] === 'new-split')
-  expect(split?.argv[6]).toBe(`sh ${quoted}/run.sh'`)
+  expect(split?.argv[6]).toBe(`sh -c ${quoteSh(sh)}`)
   finish(fake, json('C'))
   await fake.clock.advance(2000)
   expect((await running).reply).toEqual({ selected: ['C'] })
@@ -301,7 +313,7 @@ test('the policy is loaded standalone from the run folder, whatever the service 
   await settle()
   const dir = dirOf(fake)
   const quotedDir = `'${dir.replaceAll("'", `'\\''`)}`
-  const sh = fake.files[`${dir}/run.sh`]!
+  const sh = innerOf(fake)
   expect(sh).toContain(` && OPENCODE_CONFIG=${quotedDir}/opencode.json' opencode run --standalone -m `)
   finish(fake, json('A'))
   await fake.clock.advance(2000)
@@ -336,4 +348,79 @@ test('a split that exits 0 without OK fails rather than running twice', async ()
   const result = await runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
   expect(result.outcome).toBe('failed')
   expect(fake.runs.some(r => r.argv[0] === 'opencode')).toBe(false)
+})
+
+test('tampering with a run file during the run is caught and no reply comes back', async () => {
+  for (const name of ['persona.md', 'item.json', 'opencode.json']) {
+    const fake = paneFake()
+    const running = runDelegate(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+    await settle()
+    const dir = dirOf(fake)
+    fake.files[`${dir}/${name}`] += ' '
+    finish(fake, json('B'))
+    await fake.clock.advance(2000)
+    const result = await running
+    expect(result.outcome).toBe('invalid')
+    expect(result.why).toBe('run files changed')
+    expect(result.reply).toBeUndefined()
+  }
+  // A run file that cannot be read back counts as changed.
+  const gone = paneFake()
+  const running = runDelegate(gone.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300 })
+  await settle()
+  delete gone.files[`${dirOf(gone)}/item.json`]
+  finish(gone, json('B'))
+  await gone.clock.advance(2000)
+  expect((await running).why).toBe('run files changed')
+})
+
+// The words of a shell line made only of single-quoted values and bare words
+// (`'a'\\''b'` is one word a'b), as sh reads it. Any other quoting or
+// expansion character in a bare word is an error: every value must be quoted.
+function words(line: string): string[] {
+  const out: string[] = []
+  let word: string | undefined
+  for (let i = 0; i < line.length; ) {
+    const c = line[i]!
+    if (c === "'") {
+      const end = line.indexOf("'", i + 1)
+      if (end < 0) throw new Error('unterminated quote')
+      word = (word ?? '') + line.slice(i + 1, end)
+      i = end + 1
+    } else if (c === '\\' && line[i + 1] === "'") {
+      word = (word ?? '') + "'"
+      i += 2
+    } else if (c === ' ') {
+      if (word !== undefined) out.push(word)
+      word = undefined
+      i++
+    } else if (/[A-Za-z0-9_=\-/.&;>$?]/.test(c)) {
+      word = (word ?? '') + c
+      i++
+    } else throw new Error(`bare ${c} at ${i}`)
+  }
+  if (word !== undefined) out.push(word)
+
+  return out
+}
+
+test('the pane command is one sh -c line with every value single-quoted', async () => {
+  const fake = paneFake("/Users/o'neil smith")
+  const running = runDelegate(fake.engine, { item: { ...CHOICE, id: "a'b" }, persona: { ...PERSONA, model: "x'y" }, timeLimitSec: 300 })
+  await settle()
+  const dir = dirOf(fake)
+  const command = fake.runs.find(r => r.argv[1] === 'new-split')!.argv[6]!
+  expect(fake.files[`${dir}/run.sh`]).toBeUndefined()
+  const outer = words(command)
+  expect(outer).toHaveLength(3)
+  expect(outer.slice(0, 2)).toEqual(['sh', '-c'])
+  // Inside, the paths, model and instruction are each one word; the redirections are bare.
+  expect(words(outer[2]!)).toEqual([
+    'cd', dir, '&&', `OPENCODE_CONFIG=${dir}/opencode.json`, 'opencode', 'run', '--standalone', '-m', "x'y",
+    '--file', `${dir}/persona.md`, '--file', `${dir}/item.json`, INSTRUCTION,
+    '>', `${dir}/answer.txt`, `2>${dir}/error.txt;`, 'echo', '$?', '>', `${dir}/exit.txt`,
+  ])
+  finish(fake, json('A'))
+  await fake.clock.advance(2000)
+  await running
 })

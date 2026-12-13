@@ -58,3 +58,29 @@ test("a Bash command in this repository's path still passes", async ($, on) => {
   const command = 'cd "/Volumes/OWC Envoy Ultra/projects/claude-code-attention-panel" && ls .claude-plugin'
   expect((await call($, { tool: 'Bash', command })).result).toBe('ran Bash')
 })
+
+test('case variants are the same files on macOS and are refused', async ($, on) => {
+  open($, on)
+  await $.session.start(START)
+  expect((await call($, { tool: 'Edit', file_path: '/Home/Me/.Claude/Attention-Panel/runs/a/run.sh' })).deny).toBe(DENY)
+  expect((await call($, { tool: 'Edit', file_path: '~/.Claude/Attention-Panel/runs/a/run.sh' })).deny).toBe(DENY)
+  expect((await call($, { tool: 'Bash', command: 'echo x >> ~/.Claude/Attention-Panel/runs/a/run.sh' })).deny).toBe(DENY)
+})
+
+test('a Bash command with doubled slashes or dot segments is refused', async ($, on) => {
+  open($, on)
+  await $.session.start(START)
+  for (const command of ['echo x > ~/.claude//attention-panel/a', 'echo x > ~/.claude/./attention-panel/a', 'echo x > ~/.claude/././/attention-panel/a']) {
+    expect((await call($, { tool: 'Bash', command })).deny).toBe(DENY)
+  }
+})
+
+test('any tool naming the folder in file_path, path or notebook_path is refused', async ($, on) => {
+  open($, on)
+  await $.session.start(START)
+  expect((await call($, { tool: 'Read', file_path: RUN })).deny).toBe(DENY)
+  expect((await call($, { tool: 'Grep', path: '/home/me/.claude/attention-panel/runs' })).deny).toBe(DENY)
+  expect((await call($, { tool: 'mcp__other__thing', path: '~/.claude/attention-panel/x' })).deny).toBe(DENY)
+  expect((await call($, { tool: 'Read', file_path: '/proj/a.ts' })).result).toBe('ran Read')
+  expect((await call($, { tool: 'mcp__other__thing', path: '/proj/a' })).result).toBe('ran mcp__other__thing')
+})

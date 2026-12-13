@@ -376,17 +376,22 @@ async function change($: EngineInterface, file: string, edit: (entries: unknown[
   return { source, entries }
 }
 
-// The delegate's run folders (persona, item, policy, run script) live under the
-// panel's folder in HOME. Claude's file tools and shell may not touch them: a
-// change there would be a change to what the delegate is allowed to do.
+// The delegate's run folders (persona, item, policy) live under the panel's
+// folder in HOME. Claude's tools and shell may not touch them: a change there
+// would be a change to what the delegate is allowed to do. This is a guard
+// against mistakes, not a sandbox: a Bash command that splits the path with
+// `cd`, quotes or globs gets past it; the runner re-reads the files after each
+// run for that. Everything is compared in lower case, as macOS does.
 const GUARD_TEXT = "The attention panel's delegation files are kept by the panel. Ask the owner to change delegation with /attention setup."
 const GUARD_SEGMENT = '/.claude/attention-panel'
+const OWN_TOOLS = 'mcp__attention-panel__'
+const PATH_FIELDS = ['file_path', 'path', 'notebook_path']
 
-// A path with `.`, `..` and repeated slashes resolved, and a leading `~` made HOME.
+// A path with `.`, `..` and repeated slashes resolved, a leading `~` made HOME, in lower case.
 function cleaned(path: string, home: string | undefined): string {
   const full = path === '~' || path.startsWith('~/') ? `${home ?? '~'}${path.slice(1)}` : path
   const kept: string[] = []
-  for (const part of full.split('/')) {
+  for (const part of full.toLowerCase().split('/')) {
     if (part === '..') kept.pop()
     else if (part !== '' && part !== '.') kept.push(part)
   }
@@ -398,16 +403,23 @@ function cleaned(path: string, home: string | undefined): string {
 // `/.claude/attention-panel/` segment is guarded instead of nothing.
 async function guardDenial($: EngineInterface, e: Record<string, unknown>): Promise<string | undefined> {
   const tool = String(e.tool)
-  if (tool === 'Bash') return typeof e.command === 'string' && e.command.includes('.claude/attention-panel') ? GUARD_TEXT : undefined
-  if (tool !== 'Edit' && tool !== 'Write' && tool !== 'NotebookEdit') return undefined
-  const path = tool === 'NotebookEdit' ? e.notebook_path : e.file_path
-  if (typeof path !== 'string') return undefined
+  if (tool.startsWith(OWN_TOOLS)) return undefined
+  if (tool === 'Bash') {
+    const command = typeof e.command === 'string' ? e.command.toLowerCase().replace(/\/+/g, '/').replace(/\/(\.\/)+/g, '/') : ''
+
+    return command.includes('.claude/attention-panel') ? GUARD_TEXT : undefined
+  }
+  const paths = PATH_FIELDS.map(field => e[field]).filter((one): one is string => typeof one === 'string')
+  if (paths.length === 0) return undefined
   const home = await $.env.get('HOME')
   const base = typeof home === 'string' && home.startsWith('/') ? home : undefined
-  const place = `${cleaned(path, base)}/`
-  const isGuarded = base === undefined ? place.includes(`${GUARD_SEGMENT}/`) : place.startsWith(`${cleaned(base, undefined)}${GUARD_SEGMENT}/`)
+  const isGuarded = (path: string): boolean => {
+    const place = `${cleaned(path, base)}/`
 
-  return isGuarded ? GUARD_TEXT : undefined
+    return base === undefined ? place.includes(`${GUARD_SEGMENT}/`) : place.startsWith(`${cleaned(base, undefined)}${GUARD_SEGMENT}/`)
+  }
+
+  return paths.some(isGuarded) ? GUARD_TEXT : undefined
 }
 
 // The first entry with that id: the one a press or a tool call means.
