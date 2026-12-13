@@ -28,6 +28,9 @@ export type ActionItem = {
   selected?: string[]
   note?: string
   respondedAt?: string
+  // Written when a delegate or a standing rule answered: who, and why.
+  answeredBy?: string
+  reasoning?: string
 }
 
 export type Board = {
@@ -58,8 +61,69 @@ export type Draft = {
 // By item id.
 export type Drafts = Record<string, Draft>
 
+// What the person gave as an answer: a yes or a no, the options picked, or
+// what they typed.
+export type Reply = { response: 'accepted' | 'rejected' } | { selected: string[] } | { note: string }
+
+export type Mode = 'off' | 'partial' | 'full'
+export type Category = 'credentials' | 'irreversible' | 'publish' | 'spending' | 'outside-project' | 'security' | 'permission'
+export type Persona = { name: string; model: string; description: string; instructions: string }
+export type StandingRule = { title: string; detail?: string; type: AnswerType; options?: string[]; reply: Reply }
+export type Settings = {
+  mode: Mode
+  persona: string
+  budget: number
+  timeLimitSec: number
+  extraReserved: Category[]
+  standingRules: StandingRule[]
+  backlog: string[] // ids open when delegation turned on
+  ownerOnly: string[] // ids overturned or escalated
+}
+export type Verdict = { route: 'owner' | 'delegate'; reason: string; hits: Category[]; label?: string }
+export type LogEntry = {
+  at: string
+  id: string
+  title: string
+  route: 'owner' | 'delegate' | 'rule' | 'answered-by-owner'
+  reason?: string
+  hits?: Category[]
+  label?: string
+  persona?: string
+  model?: string
+  answer?: Reply
+  reasoning?: string
+  durationMs?: number
+  // `stopped`: the run never began, as another session took the lock; that session routes the item.
+  outcome?: 'answered' | 'escalated' | 'invalid' | 'timeout' | 'failed' | 'stopped'
+  // Why a run's outcome was not an answer written to the item.
+  why?: string
+  overturned?: boolean
+}
+export type DelegationView = {
+  mode: Mode
+  persona: string
+  count: number
+  budget: number
+  pausedBy?: 'budget' | 'failures' | 'no-opencode'
+  isElsewhere?: boolean // another session holds the lock
+  running?: string // item id being answered
+  reasons: Record<string, string> // item id -> "kept for you: publish"
+  escalations?: Record<string, string> // item id -> the delegate's reasoning for escalating it, clipped
+}
+// The guided setup's step and what the owner has entered so far; null when setup is closed.
+export type SetupView = { step: 1 | 2 | 3 | 4 | 5 | 6; draft: Record<string, string> } | null
+
 declare module 'claude-code' {
   interface PluginState {
-    'attention-panel': { board: Shaped<Board>; drafts: Shaped<Drafts>; focused: Shaped<string | null> }
+    'attention-panel': {
+      board: Shaped<Board>
+      drafts: Shaped<Drafts>
+      delegation: Shaped<DelegationView>
+      setup: Shaped<SetupView>
+      // Whether the pane shows the decision log in place of the list.
+      logView: Shaped<boolean>
+      // The item whose control holds the keyboard ring, if any.
+      focused: Shaped<string | null>
+    }
   }
 }

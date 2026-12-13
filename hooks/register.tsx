@@ -1,7 +1,12 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ActionItem, AnswerSpec, AnswerType, Board, Draft, Drafts } from '../types'
+import type { ActionItem, AnswerSpec, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
+import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, formatOf, isEntry, readAnswer, text } from './format'
+import { markOverturned } from './log'
+import { DEFAULTS, editSettings, isPlainName } from './personas'
+import { type By, type RouterDeps, changeDelegation, kickRouting, note, resume, shownMode, startRouting } from './route'
+import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
 
 const PANE = 'attention'
 const TITLE = 'Needs your attention'
@@ -22,13 +27,10 @@ const LABEL: Record<Group, string> = {
 }
 // An item whose kind is not one of the four is still shown, last, under "Other".
 const ORDER: Group[] = [...KINDS, 'other']
-// The answers an item can ask for, and what a list of options may hold.
-const ANSWERS: AnswerType[] = ['confirm', 'choice', 'multi', 'text']
-const MIN_OPTIONS = 2
-const MAX_OPTIONS = 8
-const MAX_LABEL = 60
 // An id the mod can name in a prompt it sends for the person.
 const SAFE_ID = /^[A-Za-z0-9._-]{1,64}$/
+// The fields an answer writes on an item; all of them go when it is taken back or asked again.
+const ANSWER_FIELDS = ['response', 'selected', 'note', 'respondedAt', 'answeredBy', 'reasoning']
 // Theme keys, so the headings follow the person's Claude Code theme.
 // The colour a command is drawn in: the one the prompt uses for a shell line.
 const COMMAND = 'bashBorder'
@@ -68,6 +70,14 @@ const instruction = (file: string): string =>
 const board = atom({ plugin: 'attention-panel', key: 'board' } as const, { items: [] } as Board, {
   shape: 'board-6',
 })
+
+// What the router shows of delegation: the same atom as the router's own (a
+// read must name its atom in the file that reads it).
+const delegation = atom(
+  { plugin: 'attention-panel', key: 'delegation' } as const,
+  { mode: DEFAULTS.mode, persona: DEFAULTS.persona, count: 0, budget: DEFAULTS.budget, reasons: {} } as DelegationView,
+  { shape: 'delegation-1' },
+)
 
 // What the person has begun and not sent, by item id.
 const drafts = atom({ plugin: 'attention-panel', key: 'drafts' } as const, {} as Drafts, { shape: 'drafts-1' })
@@ -144,11 +154,6 @@ async function rawList($: EngineInterface, file: string): Promise<string | undef
   }
 }
 
-type Entry = Record<string, unknown>
-
-// The array may hold anything a hand edit left in it: only an object is looked into.
-const isEntry = (one: unknown): one is Entry => typeof one === 'object' && one !== null && !Array.isArray(one)
-
 // An item as the pane draws it. The file may be edited by hand, so every field
 // the pane reads is taken only when it is of the type the pane expects: a
 // number where a sentence should be is left out, not drawn. The file itself is
@@ -172,6 +177,8 @@ function clean(one: Entry): ActionItem {
     ...(one.answer === undefined || one.answer === null ? {} : { answer: one.answer as AnswerSpec }),
     ...(responses.includes(one.response as string) ? { response: one.response as ActionItem['response'] } : {}),
     ...(hasSelected ? { selected: one.selected as string[] } : {}),
+    ...picked('answeredBy'),
+    ...picked('reasoning'),
   }
 }
 
@@ -216,9 +223,18 @@ function openIds(text: string | undefined): Set<string> {
 // over on a reload, when the first read fills it without a toast.
 let known: Set<string> | undefined
 
+// The status line: what waits on the person, and the delegation mode when it is on.
+function statusOf(waiting: number): string | undefined {
+  const mode = shownMode()
+  const delegating = mode === 'off' ? '' : `delegation ${mode}`
+  if (waiting === 0) return delegating || undefined
+
+  return `${waiting} waiting on you${delegating && ` · ${delegating}`}`
+}
+
 function announce($: EngineInterface, state: Board): void {
   const open = state.items.filter(isOpen)
-  $.ui.status(open.length > 0 ? `${open.length} waiting on you` : undefined)
+  $.ui.status(statusOf(open.length))
   // A broken file says nothing about what is new. A missing one does: nothing
   // is known yet, so the first item Claude adds is announced.
   if (state.error === 'invalid') return
@@ -241,7 +257,66 @@ function duplicatesOf(items: ActionItem[]): string[] {
 // nothing else. `null` is a file that was not there.
 let last: { source: string; text: string | null } | undefined
 
+function routerDeps($: EngineInterface, file: string, isTelling: boolean): RouterDeps {
+  return {
+    root: () => projectRoot($),
+    items: async () => (await read($, board)).items,
+    isListRead: async () => (await read($, board)).error === undefined,
+    // Only a list that is not there is an empty one: any other failure to read
+    // says nothing about what is open. Whether it is there is asked, not read from
+    // the wording of the failure.
+    openNow: async () => {
+      let raw: string
+      try {
+        raw = String(await $.fs.read(await sourceOf($, file)))
+      } catch {
+        const isThere = await sourceOf($, file)
+          .then(source => $.fs.exists(source))
+          .catch(() => true)
+
+        return isThere ? undefined : []
+      }
+      try {
+        return parse(raw).items.filter(isOpen).map(item => item.id)
+      } catch {
+        return undefined
+      }
+    },
+    shownOf,
+    answer: (id, seen, reply, by) => inTurn(() => answer($, file, id, seen, reply, isTelling, by)),
+    modeChanged: async () => {
+      $.ui.status(statusOf((await read($, board)).items.filter(isOpen).length))
+    },
+  }
+}
+
+// What setup needs of the mod: the project, and a change of settings made as the owner.
+function setupDeps($: EngineInterface, file: string, isTelling: boolean): SetupDeps {
+  return {
+    root: () => projectRoot($),
+    change: edit => changeDelegation($, routerDeps($, file, isTelling), edit),
+  }
+}
+
+// Where a run of the command came from that is the owner's own: typed at the
+// terminal, or sent from their phone or Slack. A plugin, a peer session, the
+// model's own channels and an SDK host (whose prompt may be built from untrusted
+// text) cannot change the mode.
+const OWNER_ORIGINS = ['composer', 'bridge', 'slack-ping']
+const MODES = ['off', 'partial', 'full'] as const
+const SETTINGS_UNSAVED = 'Delegation settings could not be saved.'
+
+// Every read of the list ends with a routing pass, which runs on its own and
+// is never waited for here.
 async function refresh($: EngineInterface, file: string): Promise<void> {
+  try {
+    await reload($, file)
+  } finally {
+    kickRouting()
+  }
+}
+
+async function reload($: EngineInterface, file: string): Promise<void> {
   let source = file
   let text: string | null = null
   try {
@@ -333,69 +408,57 @@ async function change($: EngineInterface, file: string, edit: (entries: unknown[
   return { source, entries }
 }
 
+// The delegate's run folders (persona, item, policy) live under the panel's
+// folder in HOME. Claude's tools and shell may not touch them: a change there
+// would be a change to what the delegate is allowed to do. This is a guard
+// against mistakes, not a sandbox: a Bash command that splits the path with
+// `cd`, quotes or globs gets past it; the runner re-reads the files after each
+// run for that. Everything is compared in lower case, as macOS does.
+const GUARD_TEXT = "The attention panel's delegation files are kept by the panel. Ask the owner to change delegation with /attention setup."
+const GUARD_SEGMENT = '/.claude/attention-panel'
+const OWN_TOOLS = 'mcp__attention-panel__'
+const PATH_FIELDS = ['file_path', 'path', 'notebook_path']
+
+// A path with `.`, `..` and repeated slashes resolved, a leading `~` made HOME, in lower case.
+function cleaned(path: string, home: string | undefined): string {
+  const full = path === '~' || path.startsWith('~/') ? `${home ?? '~'}${path.slice(1)}` : path
+  const kept: string[] = []
+  for (const part of full.toLowerCase().split('/')) {
+    if (part === '..') kept.pop()
+    else if (part !== '' && part !== '.') kept.push(part)
+  }
+
+  return `/${kept.join('/')}`
+}
+
+// The reason a call is refused, or undefined. Without HOME, and for a relative
+// path, the literal `/.claude/attention-panel/` segment is guarded instead of nothing.
+async function guardDenial($: EngineInterface, e: Record<string, unknown>): Promise<string | undefined> {
+  const tool = String(e.tool)
+  if (tool.startsWith(OWN_TOOLS)) return undefined
+  if (tool === 'Bash') {
+    const command = typeof e.command === 'string' ? e.command.toLowerCase().replace(/\/+/g, '/').replace(/\/(\.\/)+/g, '/') : ''
+
+    return command.includes('.claude/attention-panel') ? GUARD_TEXT : undefined
+  }
+  const paths = PATH_FIELDS.map(field => e[field]).filter((one): one is string => typeof one === 'string')
+  if (paths.length === 0) return undefined
+  const home = await $.env.get('HOME')
+  const base = typeof home === 'string' && home.startsWith('/') ? home : undefined
+  const isGuarded = (path: string): boolean => {
+    const place = `${cleaned(path, base)}/`
+    // A relative path is not resolved against HOME: the segment anywhere in it is guarded.
+    const isRelative = !path.startsWith('/') && !path.startsWith('~')
+    if (base === undefined || isRelative) return place.includes(`${GUARD_SEGMENT}/`)
+
+    return place.startsWith(`${cleaned(base, undefined)}${GUARD_SEGMENT}/`)
+  }
+
+  return paths.some(isGuarded) ? GUARD_TEXT : undefined
+}
+
 // The first entry with that id: the one a press or a tool call means.
 const entryOf = (entries: unknown[], id: string): Entry | undefined => entries.filter(isEntry).find(one => one.id === id)
-
-const text = (value: unknown): string | undefined =>
-  typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
-
-// The answer an item asks for, as written in the file or given to the tool:
-// undefined when there is none, the cleaned-up answer when it can be drawn, and
-// otherwise a sentence saying what to put right.
-function readAnswer(value: unknown): AnswerSpec | string | undefined {
-  if (value === undefined) return undefined
-  if (!isEntry(value) || !ANSWERS.includes(value.type as AnswerType)) return `answer_type must be one of ${ANSWERS.join(', ')}.`
-  const type = value.type as AnswerType
-  if (type === 'confirm' || type === 'text') return { type }
-  const given: unknown[] = Array.isArray(value.options) ? value.options : []
-  const options = given.map(text)
-  if (
-    options.length < MIN_OPTIONS ||
-    options.length > MAX_OPTIONS ||
-    options.some(label => label === undefined || label.length > MAX_LABEL) ||
-    new Set(options).size !== options.length
-  ) {
-    return `${type} needs ${MIN_OPTIONS} to ${MAX_OPTIONS} options: short labels of at most ${MAX_LABEL} characters, each different.`
-  }
-  const labels = options as string[]
-  const wanted: unknown[] = Array.isArray(value.recommended) ? value.recommended : []
-  const named = wanted.map(text).filter((label): label is string => label !== undefined && labels.includes(label))
-  // A choice has one pick, the first Claude named; a multi keeps the options' order.
-  const recommended = type === 'choice' ? named.slice(0, 1) : labels.filter(label => named.includes(label))
-
-  return { type, options: labels, ...(recommended.length > 0 ? { recommended } : {}) }
-}
-
-// What the pane draws for an item, and what a press on it means.
-type Format = {
-  type: AnswerType | 'none'
-  options: string[]
-  recommended: string[]
-  // The words on the confirm buttons; a confirm with no negative has one button.
-  positive?: string
-  negative?: string
-  // A press on the positive button also marks the item done.
-  isClosing: boolean
-}
-
-function formatOf(item: ActionItem): Format {
-  const read = readAnswer(item.answer ?? undefined)
-  // An answer a hand edit broke is passed over: the item falls back to what its kind gets.
-  const spec = typeof read === 'object' ? read : undefined
-  const plain = { options: [], recommended: [], isClosing: false }
-  if (spec && spec.type !== 'confirm') {
-    return { ...plain, type: spec.type, options: spec.options ?? [], recommended: spec.recommended ?? [] }
-  }
-  // A recommendation with no answer asked for is the question of 0.4.0: accept
-  // it or reject it, whatever the item's kind.
-  if (!spec && item.recommendation) return { ...plain, type: 'confirm', positive: 'Accept', negative: 'Reject' }
-  if (item.kind === 'sign-off') return { ...plain, type: 'confirm', positive: 'Approve', negative: 'Reject' }
-  if (item.kind === 'review') return { ...plain, type: 'confirm', positive: 'Reviewed', isClosing: true }
-  if (item.kind === 'blocked') return { ...plain, type: 'confirm', positive: 'Done', isClosing: true }
-  if (spec) return { ...plain, type: 'confirm', positive: 'Accept', negative: 'Reject' }
-
-  return { ...plain, type: 'none' }
-}
 
 // The options ticked on a multi: the person's own ticks once they have changed
 // one, and until then what Claude recommends. A tick for an option that is no
@@ -480,17 +543,15 @@ function partsOf(line: string): Part[] {
 const shownOf = (item: ActionItem): string =>
   JSON.stringify([item.kind, item.title, item.detail, item.path, item.recommendation, formatOf(item)])
 
-// What the person gave as an answer: a yes or a no, the options picked, or
-// what they typed.
-type Reply = { response: 'accepted' | 'rejected' } | { selected: string[] } | { note: string }
-
 const GONE = 'That item is no longer waiting for an answer.'
 const MOVED = 'The question changed; look again.'
 
 // An answer given in the pane is written onto the item in the list file, so it
 // survives the session and Claude finds it there. The file is read again
 // first, so an edit made since the pane last drew is kept; an answer to a
-// question that is no longer the one drawn is refused.
+// question that is no longer the one drawn is refused. `by` names a delegate
+// or a standing rule that answered in the owner's place. Says whether the
+// answer was written.
 async function answer(
   $: EngineInterface,
   file: string,
@@ -498,15 +559,20 @@ async function answer(
   seen: string,
   reply: Reply,
   isTelling: boolean,
-): Promise<void> {
+  by?: By,
+): Promise<boolean> {
   let hasRecommendation = false
+  let title = ''
   const changed = await change($, file, entries => {
     const item = entryOf(entries, id)
     // Judged as the pane reads it, so a field of the wrong type counts for nothing here too.
     const view = item && clean(item)
     if (!item || !view || view.done || view.response) return GONE
     if (shownOf(view) !== seen) return MOVED
+    title = view.title
     const format = formatOf(view)
+    // A step only the owner can take is never done in their name.
+    if (by && format.isClosing) return MOVED
     hasRecommendation = Boolean(view.recommendation)
     // Only what this answer gives goes onto the item. A note or picks already
     // there were not the person's, and are taken off so the answer does not
@@ -528,9 +594,97 @@ async function answer(
       given.response = 'answered'
       given.note = reply.note
     }
-    for (const key of ['response', 'selected', 'note', 'respondedAt']) delete item[key]
+    if (by) {
+      given.answeredBy = by.kind === 'rule' ? 'rule' : `delegate:${by.persona}`
+      if (by.kind === 'delegate') given.reasoning = by.reasoning
+    }
+    for (const key of ANSWER_FIELDS) delete item[key]
     Object.assign(item, given)
     item.respondedAt = new Date().toISOString()
+
+    return undefined
+  })
+  const name = SAFE_ID.test(id) ? `"${id}"` : 'one item'
+  // A delegate or a rule answered: the owner pressed nothing, so nothing is
+  // toasted, and Claude is always told, in fixed words that carry no item text.
+  if (by) {
+    if ('error' in changed) {
+      await refresh($, file)
+
+      return false
+    }
+    const who = by.kind === 'rule' ? 'A standing rule' : isPlainName(by.persona) ? `The ${by.persona} delegate` : 'The delegate'
+    void $.prompt.submit({
+      text: `${who} answered action item ${name} in the attention panel. Read the item in ${file} and act on that answer, then update the list.`,
+    })
+
+    return true
+  }
+  if ('error' in changed) {
+    await $.ui.toast(changed.isRefused ? changed.error : 'The action list could not be updated.')
+    await refresh($, file)
+
+    return false
+  }
+  // With delegation on, the decision log holds the owner's answers too. Clipped
+  // there; a log that fails does not undo the answer.
+  if (shownMode() !== 'off') {
+    const root = await projectRoot($).catch(() => undefined)
+    if (root !== undefined) await note($, root, { id, title, route: 'answered-by-owner', answer: reply })
+  }
+  const word = 'response' in reply ? reply.response : 'answered'
+  await $.ui.toast(hasRecommendation && 'response' in reply ? `Recommendation ${word}.` : 'Answer saved.')
+  // Only the item's id and, for a yes or a no, that word are sent as a prompt,
+  // never the item's own text, the options picked or what was typed: Claude
+  // reads those from the file, so nothing in the file arrives with the
+  // person's authority. An id that is not a plain token is left out.
+  if (isTelling) {
+    const what = hasRecommendation && 'response' in reply ? `${word} your recommendation for action item ${name}` : `${word} action item ${name}`
+    void $.prompt.submit({
+      text: `In the attention panel I ${what}. Read the item in ${file} and act on that answer, then update the list.`,
+    })
+  }
+
+  return true
+}
+
+// A press on Change: the answer comes off the item, and the pane asks again.
+// Claude is not told: there is nothing to act on until a new answer is given.
+async function reopen($: EngineInterface, file: string, id: string): Promise<void> {
+  const changed = await change($, file, entries => {
+    const item = entryOf(entries, id)
+    if (!item || item.done) return GONE
+    for (const key of ANSWER_FIELDS) delete item[key]
+
+    return undefined
+  })
+  if ('error' in changed) {
+    await $.ui.toast(changed.isRefused ? changed.error : 'The action list could not be updated.')
+    await refresh($, file)
+  }
+}
+
+// A press on Overturn: the item is made the owner's for good first, so no routing
+// pass between the two writes can hand it to the delegate again; then the
+// delegate's (or rule's) answer comes off, and Claude is told to wait. A store
+// that fails leaves the answer to come off all the same, and says so. The prompt
+// is fixed words, the item's id when it is a plain token, and the file: never the
+// item's text. Called in turn with the list's writers; the settings' turn never
+// waits on the list's, so the two cannot wait on each other.
+async function overturn($: EngineInterface, file: string, id: string): Promise<void> {
+  const root = await projectRoot($).catch(() => undefined)
+  const isKept =
+    root !== undefined &&
+    (await editSettings($, root, s => (s.ownerOnly.includes(id) ? undefined : { ...s, ownerOnly: [...s.ownerOnly, id] })).then(
+      () => true,
+      () => false,
+    ))
+  const changed = await change($, file, entries => {
+    const item = entryOf(entries, id)
+    if (!item || item.done) return GONE
+    const by = item.answeredBy
+    if (by !== 'rule' && !(typeof by === 'string' && by.startsWith('delegate:'))) return MOVED
+    for (const key of ANSWER_FIELDS) delete item[key]
 
     return undefined
   })
@@ -540,34 +694,48 @@ async function answer(
 
     return
   }
-  const word = 'response' in reply ? reply.response : 'answered'
-  await $.ui.toast(hasRecommendation && 'response' in reply ? `Recommendation ${word}.` : 'Answer saved.')
-  // Only the item's id and, for a yes or a no, that word are sent as a prompt,
-  // never the item's own text, the options picked or what was typed: Claude
-  // reads those from the file, so nothing in the file arrives with the
-  // person's authority. An id that is not a plain token is left out.
-  if (isTelling) {
-    const name = SAFE_ID.test(id) ? `"${id}"` : 'one item'
-    const what = hasRecommendation && 'response' in reply ? `${word} your recommendation for action item ${name}` : `${word} action item ${name}`
-    void $.prompt.submit({
-      text: `In the attention panel I ${what}. Read the item in ${file} and act on that answer, then update the list.`,
-    })
-  }
+  if (!isKept) await $.ui.toast('Could not keep this item for you; delegation may answer it again.')
+  // The answer is off the item; a log that fails must not undo that or hide it from Claude.
+  if (root !== undefined) await markOverturned($, root, id).catch(() => undefined)
+  const name = SAFE_ID.test(id) ? `"${id}"` : 'one item'
+  void $.prompt.submit({
+    text: `In the attention panel I overturned the delegate's answer to action item ${name}. Read the item in ${file}; wait for my answer before acting on it again.`,
+  })
 }
 
-// A press on Change: the answer comes off the item, and the pane asks again.
-// Claude is not told: there is nothing to act on until a new answer is given.
-async function reopen($: EngineInterface, file: string, id: string): Promise<void> {
-  const changed = await change($, file, entries => {
-    const item = entryOf(entries, id)
-    if (!item || item.done) return GONE
-    for (const key of ['response', 'selected', 'note', 'respondedAt']) delete item[key]
+// The owner's answer on an item, as a reply a rule can give; undefined when it has none.
+function replyOf(item: ActionItem): Reply | undefined {
+  if (item.note !== undefined) return { note: item.note }
+  if (item.selected !== undefined) return { selected: item.selected }
+  if (item.response === 'accepted' || item.response === 'rejected') return { response: item.response }
 
-    return undefined
-  })
-  if ('error' in changed) {
-    await $.ui.toast(changed.isRefused ? changed.error : 'The action list could not be updated.')
-    await refresh($, file)
+  return undefined
+}
+
+// A press on "Always answer this way": the item's question and the owner's answer
+// become a standing rule; one rule per question, the newest answer standing.
+async function saveRule($: EngineInterface, item: ActionItem): Promise<void> {
+  const reply = replyOf(item)
+  const format = formatOf(item)
+  if (!reply || format.type === 'none' || format.isClosing) return
+  const rule: StandingRule = {
+    title: item.title,
+    ...(item.detail === undefined ? {} : { detail: item.detail }),
+    type: format.type,
+    ...(format.options.length > 0 ? { options: format.options } : {}),
+    reply,
+  }
+  try {
+    const root = await projectRoot($)
+    const same = (one: StandingRule) =>
+      one.title === rule.title &&
+      one.detail === rule.detail &&
+      one.type === rule.type &&
+      JSON.stringify(one.options ?? []) === JSON.stringify(rule.options ?? [])
+    await editSettings($, root, s => ({ ...s, standingRules: [...s.standingRules.filter(one => !same(one)), rule] }))
+    await $.ui.toast('Standing rule saved.')
+  } catch {
+    await $.ui.toast('The standing rule could not be saved.')
   }
 }
 
@@ -613,7 +781,7 @@ async function addItem($: EngineInterface, file: string, input: Record<string, u
         Boolean(old.done) ||
         (fields.recommendation !== undefined && fields.recommendation !== old.recommendation) ||
         (answer !== undefined && JSON.stringify(answer) !== JSON.stringify(readAnswer(old.answer ?? undefined)))
-      if (isAsking) for (const key of ['response', 'selected', 'note', 'respondedAt']) delete merged[key]
+      if (isAsking) for (const key of ANSWER_FIELDS) delete merged[key]
       entries[at] = merged
     }
 
@@ -659,6 +827,8 @@ export const register: Register = (on, options) => {
   let isCaptureTurn = false
   // The first read of the list, started when the session starts.
   let loaded: Promise<unknown> = Promise.resolve()
+  // The five-second read: one, whichever start of the session set it last.
+  let tick: ReturnType<EngineInterface['clock']['every']> | undefined
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -707,6 +877,10 @@ export const register: Register = (on, options) => {
         isDeferred: false,
       })
     }
+    // Delegation starts first, so the items open now are known as the owner's
+    // before any routing pass can judge them. Nothing here is waited for.
+    startRouting($, routerDeps($, file, isTelling))
+    startSetup($)
     // The start waits for the first read, but not for long: a slow disk or a
     // slow git must not hold the session up. The pane and the timer wait for
     // the read itself.
@@ -717,7 +891,8 @@ export const register: Register = (on, options) => {
         void $.clock.after(START_WAIT, () => done())
       }),
     ])
-    $.clock.every(5000, async () => {
+    tick?.cancel()
+    tick = $.clock.every(5000, async () => {
       await loaded
       await refresh($, file)
     })
@@ -735,7 +910,7 @@ export const register: Register = (on, options) => {
       return inTurn(() => resolveItem($, file, e as Record<string, unknown>))
     }
 
-    return next(e)
+    return guardDenial($, e as Record<string, unknown>).then(deny => (deny === undefined ? next(e) : { deny }))
   }).catch(($, e, next) =>
     String(e.tool).startsWith('mcp__attention-panel__')
       ? { result: 'The action list could not be updated; edit the file directly.', isError: true }
@@ -800,7 +975,29 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('command.run', { command: 'attention' }, async $ => {
+  on('command.run', { command: 'attention' }, async ($, e) => {
+    const [verb = '', ...rest] = String(e.args ?? '').trim().split(/\s+/).filter(Boolean)
+    if (verb === 'mode') {
+      const mode = MODES.find(m => m === rest[0])
+      if (rest.length !== 1 || mode === undefined) return { text: 'Use /attention mode off, partial or full.' }
+      if (!OWNER_ORIGINS.includes(e.origin.kind)) return { text: 'Only you can change the delegation mode: type /attention mode in the prompt.' }
+      try {
+        const why = await changeDelegation($, routerDeps($, file, isTelling), s => ({ ...s, mode }))
+
+        return { text: why ?? `Delegation is now ${mode}.` }
+      } catch {
+        return { text: SETTINGS_UNSAVED }
+      }
+    }
+    if (verb === 'log' || verb === 'setup') {
+      if (verb === 'log') await openLog($)
+      else await openSetup($, await projectRoot($))
+      await $.ui.open({ id: PANE, title: TITLE })
+
+      return { text: verb === 'log' ? 'Decision log opened in the attention pane.' : 'Setup opened in the attention pane.' }
+    }
+    if (verb !== '') return { text: 'Use /attention, /attention mode off|partial|full, /attention log or /attention setup.' }
+    await closeViews($)
     await refresh($, file)
     // The pane takes the keyboard (a request: the surface grants it when the prompt is idle),
     // and the ring starts on the first open item.
@@ -831,9 +1028,13 @@ export const register: Register = (on, options) => {
     // surface then leaves out of the drawing.
     const Input = e.surface !== 'mobile' && 'Input' in table ? table.Input : undefined
     await loaded
+    // Setup or the log, when one is open, stands in place of the list.
+    const view = await drawViews($, table, e.surface, setupDeps($, file, isTelling))
+    if (view !== undefined) return view
     const now = await $.clock.now()
     const state = await read($, board)
     const begun = await read($, drafts)
+    const dv = await read($, delegation)
     const shown = ORDER.flatMap(group => state.items.filter(item => isOpen(item) && groupOf(item) === group))
     const done = state.items.filter(item => item.done).length
     // The pane has the keyboard only where there is one to have: never on the mobile app.
@@ -987,19 +1188,27 @@ export const register: Register = (on, options) => {
     // The line an answered item shows until Claude resolves it.
     const answered = (item: ActionItem) => {
       const format = formatOf(item)
+      // A delegate or a standing rule gave this answer, not the person.
+      const by = item.answeredBy
+      const isRule = by === 'rule'
+      const persona = by?.startsWith('delegate:') ? by.slice('delegate:'.length) : undefined
+      const isDelegated = isRule || persona !== undefined
+      const who = (mine: string, theirs: string) => (isDelegated ? theirs : mine)
       const said =
         item.note !== undefined
-          ? `You replied: ${item.note}`
+          ? `${who('You replied', 'Replied')}: ${item.note}`
           : item.selected !== undefined
-            ? `You chose: ${item.selected.join(', ')}`
+            ? `${who('You chose', 'Chose')}: ${item.selected.join(', ')}`
             : item.recommendation
-              ? `You ${item.response}: ${item.recommendation}`
-              : `You answered: ${(item.response === 'rejected' ? format.negative : format.positive) ?? item.response}`
+              ? `${who('You', 'Gave')} ${item.response}: ${item.recommendation}`
+              : `${who('You answered', 'Answered')}: ${(item.response === 'rejected' ? format.negative : format.positive) ?? item.response}`
 
       return (
         <Box flexDirection="column">
           <Text dimColor>{said}</Text>
-          <Box flexDirection="row">
+          {isDelegated && <Text>{isRule ? 'Answered by a standing rule' : `Answered by ${persona}`}</Text>}
+          {isDelegated && !isRule && item.reasoning && <Text dimColor>{item.reasoning}</Text>}
+          <Box flexDirection="row" gap={1}>
             <Button
               key={`change:${item.id}`}
               label="Change"
@@ -1007,13 +1216,59 @@ export const register: Register = (on, options) => {
                 void inTurn(() => reopen($, file, item.id))
               }}
             />
+            {!isDelegated && dv.mode !== 'off' && (
+              <Button
+                key={`always:${item.id}`}
+                label="Always answer this way"
+                onPress={() => {
+                  void saveRule($, item)
+                }}
+              />
+            )}
+            {isDelegated && (
+              <Button
+                key={`overturn:${item.id}`}
+                label="Overturn"
+                onPress={() => {
+                  void inTurn(() => overturn($, file, item.id))
+                }}
+              />
+            )}
           </Box>
         </Box>
       )
     }
 
+    const pauses: Record<NonNullable<typeof dv.pausedBy>, string> = {
+      budget: 'budget used up',
+      failures: '3 delegate runs failed in a row',
+      'no-opencode': 'opencode was not found',
+    }
+
     return (
       <Box flexDirection="column">
+        {dv.mode !== 'off' && (
+          <Box flexDirection="column" marginBottom={1}>
+            <Text dimColor>{`Delegation: ${dv.mode} · ${dv.persona} · ${dv.count}/${dv.budget}`}</Text>
+            {dv.isElsewhere && <Text dimColor>Delegation runs in another session</Text>}
+          </Box>
+        )}
+        {dv.pausedBy && (
+          <Box flexDirection="column" marginBottom={1}>
+            <Text color="warning">{`Delegation paused: ${pauses[dv.pausedBy]}`}</Text>
+            {(dv.pausedBy === 'budget' || dv.pausedBy === 'failures') && (
+              <Box flexDirection="row">
+                <Button
+                  key="resume"
+                  label="Resume"
+                  onPress={() => {
+                    void resume($)
+                  }}
+                />
+              </Box>
+            )}
+          </Box>
+        )}
         {state.isUncaptured && (
           <Box flexDirection="column" marginBottom={1}>
             <Text color="warning">Claude asked you for something that is not in this list.</Text>
@@ -1079,6 +1334,11 @@ export const register: Register = (on, options) => {
                     {item.detail && line(item.detail, { dimColor: true })}
                     {item.path && <Text dimColor>{item.path}</Text>}
                     {item.recommendation && !item.response && line(`Claude recommends: ${item.recommendation}`, { color: 'claude' })}
+                    {isFirst(item) && !item.response && dv.running === item.id && <Text dimColor>delegate answering…</Text>}
+                    {isFirst(item) && !item.response && dv.mode !== 'off' && dv.reasons[item.id] && <Text dimColor>{dv.reasons[item.id]}</Text>}
+                    {isFirst(item) && !item.response && dv.mode !== 'off' && dv.reasons[item.id] && dv.escalations?.[item.id] && (
+                      <Text dimColor>{dv.escalations[item.id]}</Text>
+                    )}
                     {isFirst(item) && (item.response ? answered(item) : controls(item))}
                   </Box>
                 </Box>

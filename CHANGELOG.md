@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.0
+
+Delegated answers. A separate AI agent, under a persona you choose, can answer routine items while you are away. Off by default.
+
+- Three modes, set only by you with `/attention mode off|partial|full` (from your own prompt, not from scripts, the SDK or another session) or in setup. `partial` keeps the floor, security and permission requests for you; `full` keeps the floor. The floor is credentials, irreversible actions, publishing, spending and anything outside the project.
+- A gate for each new item: word rules first, then a classifier. A rule hit never reaches the classifier. Any doubt or error goes to you. Items open when you turn delegation on, items with nothing to pick (**Done**, **Reviewed**) and items you overturned stay with you.
+- The panel starts the delegate itself: `opencode run --standalone` with a deny-all tool policy passed inline in its environment (no policy file), the local `ollama/qwen4:35b-a3b-nvfp4` by default or the persona's model, and a time limit. It reads the answer only from opencode's own output and checks it against the item. With cmux, a pane shows the run's progress; it is not read back. The run files are re-checked after each run.
+- Three starter personas (`aec-expert`, `ma-banker`, `generalist`), and `/attention setup` in six steps: mode, persona, new persona, model (with a test), limits, summary.
+- In the pane: `Answered by <persona>` with the reasoning, **Overturn**, `kept for you: <reason>` on held items (with the delegate's reasoning when it escalated), `delegate answering…` on the item being answered, a header with the mode, persona and count, and a band with **Resume** when delegation is paused.
+- Standing rules: **Always answer this way** answers an exact repeat of a question. Never for floor items. Listed and deleted in setup.
+- A budget of 20 delegated or rule answers a session, a pause after three failed runs in a row, and a pause with a band when opencode is not found.
+- A decision log of every answer (yours too, while delegation is on) and every item sent to you (`/attention log`, export to JSON Lines in setup). Each project keeps its newest 1,000 entries, at most 256 KB; projects untouched for 30 days lose their log at session start.
+- Claude is always told about a delegate's or a rule's answer, in fixed words with no item text, even with *Tell Claude when you answer* off.
+- A guard that refuses Claude's file tools and shell commands naming the delegation files. It is a guard against mistakes, not a sandbox: Claude runs as your user, so a deliberate attempt is not prevented. On opencode 2.5.1 the policy does not block its "Code Mode" tool. Cloud models send the item text to the provider. One session per project delegates.
+- The mod is now several files in `hooks/` instead of one.
+- Live-test fixes: the run config now declares an `ollama/` model for standalone opencode (which does not find local models itself), the progress pane is closed by its full `surface:<n>` ref, and the default time limit is 600 s (a cold model took 263 s).
+- 255 tests in all; every 0.5.0 and 0.5.1 test still passes.
+
 ## 0.5.1
 
 Answer from the keyboard.

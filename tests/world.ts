@@ -1,3 +1,4 @@
+import type { ProcessRunResult, ProcessSpawnChunk, ProcessSpawnRequest, ProcessSpawnResult } from 'claude-code'
 import { mock } from 'claude-code/testing'
 
 // The test's `on`, as the harness types it (the type itself is not exported).
@@ -49,9 +50,40 @@ export function session(on: On, initial?: string, now?: number) {
     // How often git was run, and switches that make the file fail.
     runs: 0,
     isUnreadable: false,
+    // How often the list was read.
+    reads: 0,
+    // Set, a read of the list fails with this message instead (not a missing file).
+    readFailure: undefined as string | undefined,
     isUnwritable: false,
     // A read waits for this: a test holds it open to stand for a slow disk.
     gate: Promise.resolve() as Promise<void>,
+    // One read of the settings waits for this, with the value as it stood when
+    // asked: a test sets it to stand for a store that answers slowly.
+    settingsHold: undefined as Promise<void> | undefined,
+    // The next classifier call waits for this, as a slow model would.
+    classifyHold: undefined as Promise<void> | undefined,
+    // Files other than the list, by absolute path.
+    files: {} as Record<string, string>,
+    // The mod's store, the session id, and the classifier (label it returns,
+    // whether it fails, what it was asked).
+    store: {} as Record<string, unknown>,
+    sessionId: 's1',
+    label: 'routine' as string | undefined,
+    isClassifyFailing: false,
+    classified: [] as string[],
+    // What a command run outside the mod's own git call does: argv in, result out.
+    exec: (_argv: string[], _opts?: unknown): ProcessRunResult => ({
+      exitCode: 1,
+      stdout: '',
+      stderr: '',
+      isStdoutTruncated: false,
+      isStderrTruncated: false,
+    }),
+    // What a spawned command does: a child that writes pieces and ends. Unset,
+    // `exec` answers it as one piece per stream, and a throw there is a child
+    // that cannot start (its message the reason).
+    // `signal` aborts when the caller stops the stream, as the engine kills its child.
+    spawn: undefined as undefined | ((request: ProcessSpawnRequest, signal: AbortSignal) => AsyncGenerator<ProcessSpawnChunk, ProcessSpawnResult>),
     clock: now === undefined ? mock.clock(on) : mock.clock(on, { now }),
   }
   on('command.register', () => ({ value: { command: 'attention' } }))
@@ -80,23 +112,84 @@ export function session(on: On, initial?: string, now?: number) {
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.root', () => ({ value: '/proj' }))
-  on('process.run', () => {
+  on('process.run', (_, e) => {
     world.runs += 1
 
-    return { value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: world.exec([...e.argv], e.init) }
+  })
+  on('process.spawn', async function* (_, e, next) {
+    // A stand-in answers its result as { value }.
+    if (world.spawn !== undefined) return { value: yield* world.spawn({ ...e, argv: [...e.argv] }, next.signal) }
+    let ran: ProcessRunResult
+    try {
+      ran = world.exec([...e.argv], { cwd: e.cwd, env: e.env, stdin: e.input })
+    } catch (error) {
+      // A child that cannot start: the caller's first pull rejects with why.
+      return { deny: error instanceof Error ? error.message : String(error) }
+    }
+    // The engine refuses an empty piece.
+    if (ran.stdout !== '') yield { stream: 'stdout' as const, text: ran.stdout }
+    if (ran.stderr !== '') yield { stream: 'stderr' as const, text: ran.stderr }
+
+    return { value: { code: ran.exitCode, signal: null } }
   })
   on('fs.read', async (_, e) => {
     await world.gate
-    if (world.isUnreadable || world.text === undefined || e.path !== FILE) throw new Error('ENOENT')
+    if (e.path !== FILE) {
+      const other = world.files[e.path]
+      if (other === undefined) throw new Error('ENOENT')
+
+      return { value: other }
+    }
+    // Refused with why, as the engine refuses a read the OS refused.
+    world.reads += 1
+    if (world.readFailure !== undefined) return { deny: world.readFailure }
+    if (world.isUnreadable || world.text === undefined) return { deny: 'ENOENT: no such file or directory' }
 
     return { value: world.text }
   })
+  on('fs.exists', (_, e) => ({ value: e.path === FILE ? world.readFailure !== undefined || (!world.isUnreadable && world.text !== undefined) : world.files[e.path] !== undefined }))
   on('fs.write', (_, e) => {
     if (world.isUnwritable) throw new Error('EACCES')
-    world.text = e.text
+    if (e.path === FILE) world.text = e.text
+    else world.files[e.path] = e.text
     world.writes.push(e.path)
 
     return { value: undefined }
+  })
+  on('store.get', async (_, e) => {
+    const value = world.store[e.key]
+    const hold = world.settingsHold
+    if (hold !== undefined && e.key.startsWith('settings:')) {
+      world.settingsHold = undefined
+      await hold
+    }
+
+    return { value }
+  })
+  on('store.set', (_, e) => {
+    world.store[e.key] = e.value
+
+    return { value: undefined }
+  })
+  on('store.delete', (_, e) => {
+    delete world.store[e.key]
+
+    return { value: undefined }
+  })
+  on('store.keys', () => ({ value: Object.keys(world.store) }))
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
+  on('session.id', () => ({ value: world.sessionId }))
+  on('model.classify', async (_, e) => {
+    const hold = world.classifyHold
+    if (hold !== undefined) {
+      world.classifyHold = undefined
+      await hold
+    }
+    world.classified.push(e.text)
+    if (world.isClassifyFailing) throw new Error('classify failed')
+
+    return { value: world.label }
   })
   on('prompt.submit', (_, e) => {
     world.prompts.push(e.text)
