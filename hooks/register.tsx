@@ -244,6 +244,7 @@ function routerDeps($: EngineInterface, file: string, isTelling: boolean): Route
   return {
     root: () => projectRoot($),
     items: async () => (await read($, board)).items,
+    isListRead: async () => (await read($, board)).error === undefined,
     openNow: async () => {
       const raw = await rawList($, file)
       if (raw === undefined) return []

@@ -24,6 +24,8 @@ export type RouterDeps = {
   root: () => Promise<string>
   // The items as the pane last read them.
   items: () => Promise<ActionItem[]>
+  // Whether the pane's last read found the list and could parse it.
+  isListRead: () => Promise<boolean>
   // The ids open in the list file now: none when there is no file, undefined when it cannot be read.
   openNow: () => Promise<string[] | undefined>
   shownOf: (item: ActionItem) => string
@@ -255,14 +257,17 @@ async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
   for (const item of await deps.items()) if (!firsts.has(item.id)) firsts.set(item.id, item)
   const open = [...firsts.values()].filter(item => !item.done)
   const openIds = new Set(open.map(item => item.id))
-  reasons = Object.fromEntries(Object.entries(reasons).filter(([id]) => openIds.has(id)))
-  // A verdict goes when its item is no longer open; an answered item keeps it, so Change does not route it again.
-  await editVerdicts($, root, verdicts => {
-    const gone = Object.keys(verdicts).filter(id => !openIds.has(id))
-    for (const id of gone) delete verdicts[id]
+  // A list that is missing or broken says nothing about what is closed: nothing is pruned then.
+  if (await deps.isListRead()) {
+    reasons = Object.fromEntries(Object.entries(reasons).filter(([id]) => openIds.has(id)))
+    // A verdict goes when its item is no longer open; an answered item keeps it, so Change does not route it again.
+    await editVerdicts($, root, verdicts => {
+      const gone = Object.keys(verdicts).filter(id => !openIds.has(id))
+      for (const id of gone) delete verdicts[id]
 
-    return gone.length > 0
-  })
+      return gone.length > 0
+    })
+  }
   const judged = await loadVerdicts($, root)
   for (const item of open) {
     if (item.response || settings.backlog.includes(item.id) || settings.ownerOnly.includes(item.id)) continue

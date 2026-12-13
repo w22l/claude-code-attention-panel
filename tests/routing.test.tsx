@@ -473,3 +473,31 @@ test('at the start, the log, verdicts and lock of a project untouched for 30 day
 
   expect(Object.keys(world.store).filter(k => k.endsWith(':/gone'))).toEqual(['settings:/gone'])
 })
+
+test('a list that is missing for a while prunes no verdict', async ($, on) => {
+  const { world } = delegating($, on)
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  expect(saved(world)[0]?.answeredBy).toBe('delegate:generalist')
+  const verdicts = () => Object.keys((world.store[`verdicts:${ROOT}`] as object | undefined) ?? {})
+  expect(verdicts()).toEqual(['pick-db'])
+
+  const text = world.text
+  world.text = undefined
+  await world.clock.advance(10000)
+  expect(verdicts()).toEqual(['pick-db'])
+  world.text = '[{"id": "pick-db", '
+  await world.clock.advance(10000)
+  expect(verdicts()).toEqual(['pick-db'])
+
+  // Back, and taken back by the owner: it is not judged again.
+  world.text = text
+  await world.clock.advance(5000)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'change:pick-db' })
+  await world.clock.advance(10000)
+  expect(world.classified.length).toBe(1)
+  expect(saved(world)[0]?.response).toBeUndefined()
+  await ui.unmount()
+})
