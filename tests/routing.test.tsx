@@ -346,3 +346,41 @@ test('with delegation off nothing is judged or run', async ($, on) => {
   expect(world.store[`lock:${ROOT}`]).toBeUndefined()
   expect(logOf(world)).toEqual([])
 })
+
+test('if the backlog cannot be saved at the start, nothing open then is ever delegated', async ($, on) => {
+  const open = { id: 'old', kind: 'decision', title: 'Which name for the helper?', answer: { type: 'choice', options: ['a', 'b'] } }
+  const { world, calls } = delegating($, on, { initial: list(open) })
+  // The store refuses the first write of the settings, then works again.
+  let isRefusing = true
+  world.store = new Proxy(world.store, {
+    set(target, key, value) {
+      if (isRefusing && key === `settings:${ROOT}`) {
+        isRefusing = false
+        throw new Error('store unavailable')
+      }
+      target[key as string] = value
+
+      return true
+    },
+  })
+  await $.session.start(START)
+  await world.clock.advance(15000)
+
+  expect(settingsOf(world).backlog).toEqual(['old'])
+  expect(world.classified.length).toBe(0)
+  expect(argvs(calls, 'opencode').length).toBe(0)
+  expect(saved(world)[0]?.response).toBeUndefined()
+})
+
+test('a list that cannot be read at the start holds routing back until it can', async ($, on) => {
+  const open = { id: 'old', kind: 'decision', title: 'Which name for the helper?', answer: { type: 'choice', options: ['a', 'b'] } }
+  const { world, calls } = delegating($, on, { initial: '[{"id": "old", ' })
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.text = list(open)
+  await world.clock.advance(10000)
+
+  expect(settingsOf(world).backlog).toEqual(['old'])
+  expect(world.classified.length).toBe(0)
+  expect(argvs(calls, 'opencode').length).toBe(0)
+})

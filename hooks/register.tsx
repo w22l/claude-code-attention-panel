@@ -221,14 +221,19 @@ function duplicatesOf(items: ActionItem[]): string[] {
 // nothing else. `null` is a file that was not there.
 let last: { source: string; text: string | null } | undefined
 
-// Set when the mod registers: what the routing of new items to a delegate needs.
-let routing: { file: string; isTelling: boolean } | undefined
-
 function routerDeps($: EngineInterface, file: string, isTelling: boolean): RouterDeps {
   return {
     root: () => projectRoot($),
     items: async () => (await read($, board)).items,
-    openNow: async () => [...openIds(await rawList($, file))],
+    openNow: async () => {
+      const raw = await rawList($, file)
+      if (raw === undefined) return []
+      try {
+        return parse(raw).items.filter(isOpen).map(item => item.id)
+      } catch {
+        return undefined
+      }
+    },
     shownOf,
     answer: (id, seen, reply, by) => inTurn(() => answer($, file, id, seen, reply, isTelling, by)),
   }
@@ -240,7 +245,7 @@ async function refresh($: EngineInterface, file: string): Promise<void> {
   try {
     await reload($, file)
   } finally {
-    if (routing) kickRouting($, routerDeps($, routing.file, routing.isTelling))
+    kickRouting()
   }
 }
 
@@ -585,7 +590,6 @@ export const register: Register = (on, options) => {
   const isTelling = options.tellClaude !== false
   const isInstructing = options.instructClaude !== false
   const isAutoCapturing = options.autoCapture === true
-  routing = { file, isTelling }
 
   // The open items when the turn began, and whether this turn is the mod's own
   // capture request (which must never raise another). The request is marked

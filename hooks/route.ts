@@ -24,14 +24,14 @@ export type RouterDeps = {
   root: () => Promise<string>
   // The items as the pane last read them.
   items: () => Promise<ActionItem[]>
-  // The ids open in the list file now.
-  openNow: () => Promise<string[]>
+  // The ids open in the list file now: none when there is no file, undefined when it cannot be read.
+  openNow: () => Promise<string[] | undefined>
   shownOf: (item: ActionItem) => string
   // Writes the answer if the item still reads as `seen`; false when refused.
   answer: (id: string, seen: string, reply: Reply, by: By) => Promise<boolean>
 }
 
-type Job = { id: string; item: ActionItem; seen: string; fp: string }
+type Job = { id: string; item: ActionItem; seen: string; fp: string; mode: Settings['mode'] }
 type Verdicts = Record<string, { fp: string; verdict: Verdict }>
 
 const MAX_FAILURES = 3
@@ -63,7 +63,12 @@ async function loadVerdicts($: EngineInterface, root: string): Promise<Verdicts>
 // Module state: it belongs to the session, as the module does.
 let chain: Promise<void> = Promise.resolve()
 let isPassQueued = false
-let isStarted = false
+// The session's own pass, over the engine of session.start, which lives as long as the session.
+let beat: (() => void) | undefined
+// Set once the items open at the start are known as the owner's (or delegation is off).
+let isReady = false
+// Every change to the stored verdicts goes through here, one at a time.
+let verdictTurn: Promise<unknown> = Promise.resolve()
 const queue: Job[] = []
 let isPumping = false
 // The session's counters: answers given, and runs failed in a row.
@@ -77,9 +82,29 @@ let shown: Settings = DEFAULTS
 
 // A log write that fails must not stop a route or an answer.
 async function note($: EngineInterface, root: string, entry: Omit<LogEntry, 'at'>): Promise<void> {
-  await appendLog($, root, { ...entry, title: clip(entry.title) ?? '', ...(entry.reason === undefined ? {} : { reason: clip(entry.reason) }) }).catch(
-    () => undefined,
-  )
+  const clipped = {
+    ...entry,
+    title: clip(entry.title) ?? '',
+    ...(entry.reason === undefined ? {} : { reason: clip(entry.reason) }),
+    ...(entry.why === undefined ? {} : { why: clip(entry.why) }),
+  }
+  await appendLog($, root, clipped).catch(() => undefined)
+}
+
+// Reads the stored verdicts, changes them and writes them back, in turn with
+// every other change. `edit` returns false to write nothing. Rejects when the
+// store fails, so a caller that must not go on without the write stops.
+function editVerdicts($: EngineInterface, root: string, edit: (v: Verdicts) => boolean): Promise<boolean> {
+  const run = verdictTurn.then(async () => {
+    const verdicts = await loadVerdicts($, root)
+    if (!edit(verdicts)) return false
+    await $.store.set(verdictsKey(root), verdicts)
+
+    return true
+  })
+  verdictTurn = run.catch(() => undefined)
+
+  return run
 }
 
 async function mirror($: EngineInterface): Promise<void> {
@@ -104,14 +129,17 @@ async function changeSettings($: EngineInterface, root: string, edit: (s: Settin
 }
 
 // Items open when delegation starts are the owner's: only what is raised later is judged.
+// Until this has worked no item is judged; a pass that finds it undone tries again.
 async function init($: EngineInterface, deps: RouterDeps): Promise<void> {
-  await sweepRuns($)
   const root = await deps.root()
   shown = await loadSettings($, root)
   if (shown.mode !== 'off') {
     const open = await deps.openNow()
+    // A list that cannot be read says nothing about what is open: try again on the next pass.
+    if (open === undefined) return
     await changeSettings($, root, s => ({ ...s, backlog: open }))
   }
+  isReady = true
   await mirror($)
 }
 
@@ -127,6 +155,8 @@ async function verdictFor($: EngineInterface, item: ActionItem, root: string, se
 }
 
 async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
+  if (!isReady) await init($, deps)
+  if (!isReady) return
   const root = await deps.root()
   const settings = await loadSettings($, root)
   shown = settings
@@ -149,25 +179,33 @@ async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
   for (const item of await deps.items()) if (!firsts.has(item.id)) firsts.set(item.id, item)
   const open = [...firsts.values()].filter(item => !item.done)
   const openIds = new Set(open.map(item => item.id))
-  const stored = await loadVerdicts($, root)
-  const verdicts: Verdicts = Object.fromEntries(Object.entries(stored).filter(([id]) => openIds.has(id)))
   reasons = Object.fromEntries(Object.entries(reasons).filter(([id]) => openIds.has(id)))
-  if (Object.keys(verdicts).length !== Object.keys(stored).length) await $.store.set(verdictsKey(root), verdicts)
+  // A verdict goes when its item is no longer open; an answered item keeps it, so Change does not route it again.
+  await editVerdicts($, root, verdicts => {
+    const gone = Object.keys(verdicts).filter(id => !openIds.has(id))
+    for (const id of gone) delete verdicts[id]
+
+    return gone.length > 0
+  })
+  const judged = await loadVerdicts($, root)
   for (const item of open) {
     if (item.response || settings.backlog.includes(item.id) || settings.ownerOnly.includes(item.id)) continue
     const fp = fingerprint(item)
-    if (verdicts[item.id]?.fp === fp) continue
+    if (judged[item.id]?.fp === fp) continue
     const verdict = await verdictFor($, item, root, settings)
     // Kept before anything is done on it: a store that fails leaves the item unrouted, with the owner.
-    verdicts[item.id] = { fp, verdict }
-    await $.store.set(verdictsKey(root), verdicts)
+    await editVerdicts($, root, verdicts => {
+      verdicts[item.id] = { fp, verdict }
+
+      return true
+    })
     await note($, root, { id: item.id, title: item.title, route: verdict.route, reason: verdict.reason, hits: verdict.hits, ...(verdict.label ? { label: verdict.label } : {}) })
     const at = queue.findIndex(job => job.id === item.id)
     if (at !== -1) queue.splice(at, 1)
     if (verdict.route === 'owner') reasons[item.id] = verdict.reason
     else {
       delete reasons[item.id]
-      queue.push({ id: item.id, item, seen: deps.shownOf(item), fp })
+      queue.push({ id: item.id, item, seen: deps.shownOf(item), fp, mode: settings.mode })
     }
   }
   await mirror($)
@@ -176,11 +214,26 @@ async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
 
 // An item the delegate did not answer goes back to the owner, with the reason.
 async function keep($: EngineInterface, root: string, job: Job, reason: string): Promise<void> {
-  const stored = await loadVerdicts($, root).catch((): Verdicts => ({}))
-  // A run for wording that has since changed says nothing about the new wording.
-  if (stored[job.id] !== undefined && stored[job.id]?.fp !== job.fp) return
-  reasons[job.id] = reason
-  await $.store.set(verdictsKey(root), { ...stored, [job.id]: { fp: job.fp, verdict: owner(reason) } }).catch(() => undefined)
+  let isCurrent = true
+  await editVerdicts($, root, verdicts => {
+    // A run for wording that has since changed says nothing about the new wording.
+    isCurrent = verdicts[job.id] === undefined || verdicts[job.id]?.fp === job.fp
+    if (isCurrent) verdicts[job.id] = { fp: job.fp, verdict: owner(reason) }
+
+    return isCurrent
+  }).catch(() => undefined)
+  if (isCurrent) reasons[job.id] = reason
+}
+
+// Why a job may not go on now, from settings read fresh: undefined when it may.
+function stopOf(settings: Settings, job: Job): string | undefined {
+  if (settings.mode === 'off') return 'kept for you: delegation off'
+  // Judged under other settings (a category allowed in full, and the mode is now partial).
+  if (settings.mode !== job.mode || settings.ownerOnly.includes(job.id)) return 'kept for you: delegation settings changed'
+  if (pausedBy) return 'kept for you: delegation paused'
+  if (isElsewhere) return 'kept for you: delegation runs in another session'
+
+  return undefined
 }
 
 async function pick($: EngineInterface, settings: Settings): Promise<{ persona: Persona; fallback?: string } | undefined> {
@@ -196,23 +249,23 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
   const root = await deps.root()
   const settings = await loadSettings($, root)
   shown = settings
-  const stop =
-    settings.mode === 'off'
-      ? 'kept for you: delegation off'
-      : pausedBy
-        ? 'kept for you: delegation paused'
-        : isElsewhere
-          ? 'kept for you: delegation runs in another session'
-          : undefined
+  const stop = stopOf(settings, job)
   if (stop) {
     await keep($, root, job, stop)
     await note($, root, { id: job.id, title: job.item.title, route: 'owner', reason: stop })
 
     return
   }
-  // Answered, closed or reworded while it waited: nothing to run.
+  // Answered or closed while it waited: nothing to run, the owner has it.
   const now = (await deps.items()).find(item => item.id === job.id)
-  if (!now || now.done || now.response || deps.shownOf(now) !== job.seen) return
+  if (!now || now.done || now.response) return
+  // Reworded in a way the gate does not see (kind, recommended options): the owner takes it.
+  if (deps.shownOf(now) !== job.seen) {
+    await keep($, root, job, 'kept for you: delegate invalid')
+    await note($, root, { id: job.id, title: job.item.title, route: 'delegate', outcome: 'invalid', why: 'question changed' })
+
+    return
+  }
   const picked = await pick($, settings)
   if (!picked) {
     await keep($, root, job, 'kept for you: delegate failed')
@@ -226,6 +279,14 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
   const base = { id: job.id, title: job.item.title, route: 'delegate' as const, persona: persona.name, model: persona.model, durationMs: result.durationMs, ...(fallback ? { reason: fallback } : {}) }
   if (result.outcome === 'answered' && result.reply) {
     const reasoning = result.reasoning ?? ''
+    // Settings changed during the run (mode off or another mode, or the item made the owner's): nothing is written.
+    const after = stopOf(await loadSettings($, root), job)
+    if (after !== undefined && after !== 'kept for you: delegation runs in another session') {
+      await keep($, root, job, after)
+      await note($, root, { ...base, outcome: 'invalid', why: after, reasoning })
+
+      return
+    }
     const isWritten = await deps.answer(job.id, job.seen, result.reply, { kind: 'delegate', persona: persona.name, reasoning }).catch(() => false)
     if (isWritten) {
       count += 1
@@ -283,17 +344,24 @@ async function pump($: EngineInterface, deps: RouterDeps): Promise<void> {
 }
 
 // Passes run one after another; a kick while one waits to start adds nothing.
+// Called once, from session.start: every pass and every run uses that engine,
+// which lives as long as the session, not the engine of the hook that kicked it.
 export function startRouting($: EngineInterface, deps: RouterDeps): void {
-  isStarted = true
-  chain = chain.then(() => init($, deps).catch(() => undefined))
+  chain = chain.then(async () => {
+    await sweepRuns($)
+    await init($, deps).catch(() => undefined)
+  })
+  beat = () => {
+    chain = chain.then(async () => {
+      isPassQueued = false
+      await route($, deps).catch(() => undefined)
+    })
+  }
 }
 
-export function kickRouting($: EngineInterface, deps: RouterDeps): void {
-  // Before the session starts, the items open at its start are not yet known as the owner's.
-  if (isPassQueued || !isStarted) return
+// Before the session starts nothing is routed.
+export function kickRouting(): void {
+  if (isPassQueued || beat === undefined) return
   isPassQueued = true
-  chain = chain.then(async () => {
-    isPassQueued = false
-    await route($, deps).catch(() => undefined)
-  })
+  beat()
 }
