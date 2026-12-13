@@ -2,7 +2,7 @@ import type { ProcessRunResult } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
 import type { DelegationView, LogEntry, Settings } from '../types'
-import { ADD, PANE, START, list, saved, session } from './world'
+import { ADD, ATTENTION, PANE, START, list, saved, session } from './world'
 import type { Entry, Tooling } from './world'
 
 const tool = ($: unknown): Tooling => ($ as { tool: Tooling }).tool
@@ -423,4 +423,26 @@ test('a list that cannot be read at the start holds routing back until it can', 
   expect(settingsOf(world).backlog).toEqual(['old'])
   expect(world.classified.length).toBe(0)
   expect(argvs(calls, 'opencode').length).toBe(0)
+})
+
+test('an escalation saved while the owner turns delegation off keeps both', async ($, on) => {
+  const { world, finish } = delegating($, on, { isPane: true })
+  await $.session.start(START)
+  await add($, world, DB)
+  await world.clock.advance(5000)
+  expect((await view($)).running).toBe('pick-db')
+
+  // The escalation's read of the settings answers slowly; the owner turns delegation off meanwhile.
+  let release: () => void = () => undefined
+  world.settingsHold = new Promise<void>(resolve => (release = resolve))
+  finish(0, json('escalate', 'Not enough facts.'))
+  await world.clock.settle()
+  const said = $.command.run({ ...ATTENTION, args: 'mode off' })
+  await world.clock.settle()
+  release()
+  expect((await said).text).toBe('Delegation is now off.')
+  await world.clock.settle()
+
+  expect(settingsOf(world).mode).toBe('off')
+  expect(settingsOf(world).ownerOnly).toEqual(['pick-db'])
 })

@@ -5,7 +5,7 @@ import type { ActionItem, Category, LogEntry, Persona, Reply, Settings, SetupVie
 import { runDelegate } from './delegate'
 import { FLOOR, ruleHits } from './gate'
 import { exportLog, readLog } from './log'
-import { DEFAULT_MODEL, isModelId, isPlainName, loadPersonas, loadSettings, personaFrom, saveSettings, savePersona } from './personas'
+import { DEFAULT_MODEL, editSettings, isModelId, isPlainName, loadPersonas, loadSettings, personaFrom, savePersona } from './personas'
 
 // The guided setup and the log view: what the pane draws in place of the list
 // while one of them is open. register.tsx draws the list and hands in what this
@@ -314,9 +314,13 @@ async function onExport($: EngineInterface, deps: SetupDeps): Promise<void> {
 async function onDelete($: EngineInterface, deps: SetupDeps, index: number, drawn: string): Promise<void> {
   try {
     const root = await deps.root()
-    const s = await loadSettings($, root)
-    if (JSON.stringify(s.standingRules[index]) !== drawn) return void (await refuse($, 'The rules changed; look again.'))
-    await saveSettings($, root, { ...s, standingRules: s.standingRules.filter((_, i) => i !== index) })
+    let isDrawn = true
+    await editSettings($, root, s => {
+      isDrawn = JSON.stringify(s.standingRules[index]) === drawn
+
+      return isDrawn ? { ...s, standingRules: s.standingRules.filter((_, i) => i !== index) } : undefined
+    })
+    if (!isDrawn) return void (await refuse($, 'The rules changed; look again.'))
     await setDraft($, { notice: 'Rule deleted.', error: '' })
   } catch {
     await refuse($, 'The rule could not be deleted.')

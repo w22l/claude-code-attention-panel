@@ -7,12 +7,12 @@ import {
   STARTERS,
   claimLock,
   deletePersona,
+  editSettings,
   isPlainName,
   loadPersonas,
   loadSettings,
   personaFrom,
   savePersona,
-  saveSettings,
 } from '../hooks/personas'
 import { fakeEngine, fakeStore } from './fake-engine'
 
@@ -30,10 +30,23 @@ test('settings start at the defaults', async () => {
 
 test('settings are kept per project', async () => {
   const { engine } = fakeEngine()
-  await saveSettings(engine, '/a', { ...DEFAULTS, mode: 'partial', budget: 5 })
+  await editSettings(engine, '/a', s => ({ ...s, mode: 'partial', budget: 5 }))
   expect((await loadSettings(engine, '/a')).mode).toBe('partial')
   expect((await loadSettings(engine, '/a')).budget).toBe(5)
   expect((await loadSettings(engine, '/b')).mode).toBe('off')
+})
+
+test('changes to the settings take turns: none undoes another', async () => {
+  const { engine } = fakeEngine()
+  await Promise.all([
+    editSettings(engine, '/a', s => ({ ...s, ownerOnly: [...s.ownerOnly, 'x'] })),
+    editSettings(engine, '/a', s => ({ ...s, mode: 'partial' })),
+    editSettings(engine, '/a', s => ({ ...s, ownerOnly: [...s.ownerOnly, 'y'] })),
+    editSettings(engine, '/a', () => undefined),
+  ])
+  const s = await loadSettings(engine, '/a')
+  expect(s.mode).toBe('partial')
+  expect(s.ownerOnly).toEqual(['x', 'y'])
 })
 
 test('a hand-edited store is sanitised, and the floor cannot be removed', async () => {

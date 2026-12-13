@@ -115,8 +115,29 @@ export async function loadSettings($: EngineInterface, root: string): Promise<Se
   return sanitise(await $.store.get(`settings:${root}`))
 }
 
-export async function saveSettings($: EngineInterface, root: string, s: Settings): Promise<void> {
+async function saveSettings($: EngineInterface, root: string, s: Settings): Promise<void> {
   await $.store.set(`settings:${root}`, sanitise(s))
+}
+
+// Every change to the settings goes through here, one at a time.
+let settingsTurn: Promise<unknown> = Promise.resolve()
+
+// Reads the settings fresh, changes them and writes them back, in turn with every
+// other change, so a write made meanwhile (the owner's mode, an owner-only id) is
+// never undone by a stale copy. `edit` returns undefined to write nothing. Resolves
+// to the settings as written, or undefined; rejects when the store fails.
+export function editSettings($: EngineInterface, root: string, edit: (s: Settings) => Settings | undefined): Promise<Settings | undefined> {
+  const run = settingsTurn.then(async () => {
+    const next = edit(await loadSettings($, root))
+    if (next === undefined) return undefined
+    const written = sanitise(next)
+    await saveSettings($, root, written)
+
+    return written
+  })
+  settingsTurn = run.catch(() => undefined)
+
+  return run
 }
 
 const isPersona = (p: unknown): p is Persona =>

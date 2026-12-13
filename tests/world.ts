@@ -50,6 +50,9 @@ export function session(on: On, initial?: string, now?: number) {
     isUnwritable: false,
     // A read waits for this: a test holds it open to stand for a slow disk.
     gate: Promise.resolve() as Promise<void>,
+    // One read of the settings waits for this, with the value as it stood when
+    // asked: a test sets it to stand for a store that answers slowly.
+    settingsHold: undefined as Promise<void> | undefined,
     // Files other than the list, by absolute path.
     files: {} as Record<string, string>,
     // The mod's store, the session id, and the classifier (label it returns,
@@ -130,7 +133,16 @@ export function session(on: On, initial?: string, now?: number) {
 
     return { value: undefined }
   })
-  on('store.get', (_, e) => ({ value: world.store[e.key] }))
+  on('store.get', async (_, e) => {
+    const value = world.store[e.key]
+    const hold = world.settingsHold
+    if (hold !== undefined && e.key.startsWith('settings:')) {
+      world.settingsHold = undefined
+      await hold
+    }
+
+    return { value }
+  })
   on('store.set', (_, e) => {
     world.store[e.key] = e.value
 

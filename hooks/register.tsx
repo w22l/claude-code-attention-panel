@@ -4,7 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { ActionItem, AnswerSpec, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, formatOf, isEntry, readAnswer, text } from './format'
 import { markOverturned } from './log'
-import { DEFAULTS, isPlainName, loadSettings, saveSettings } from './personas'
+import { DEFAULTS, editSettings, isPlainName } from './personas'
 import { type By, type RouterDeps, changeDelegation, kickRouting, resume, shownMode, startRouting } from './route'
 import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
 
@@ -616,9 +616,7 @@ async function overturn($: EngineInterface, file: string, id: string): Promise<v
   // The answer is off the item; a store that fails now must not undo that or hide it from Claude.
   const root = await projectRoot($).catch(() => undefined)
   if (root !== undefined) {
-    await loadSettings($, root)
-      .then(settings => (settings.ownerOnly.includes(id) ? undefined : saveSettings($, root, { ...settings, ownerOnly: [...settings.ownerOnly, id] })))
-      .catch(() => undefined)
+    await editSettings($, root, s => (s.ownerOnly.includes(id) ? undefined : { ...s, ownerOnly: [...s.ownerOnly, id] })).catch(() => undefined)
     await markOverturned($, root, id).catch(() => undefined)
   }
   const name = SAFE_ID.test(id) ? `"${id}"` : 'one item'
@@ -651,13 +649,12 @@ async function saveRule($: EngineInterface, item: ActionItem): Promise<void> {
   }
   try {
     const root = await projectRoot($)
-    const settings = await loadSettings($, root)
     const same = (one: StandingRule) =>
       one.title === rule.title &&
       one.detail === rule.detail &&
       one.type === rule.type &&
       JSON.stringify(one.options ?? []) === JSON.stringify(rule.options ?? [])
-    await saveSettings($, root, { ...settings, standingRules: [...settings.standingRules.filter(one => !same(one)), rule] })
+    await editSettings($, root, s => ({ ...s, standingRules: [...s.standingRules.filter(one => !same(one)), rule] }))
     await $.ui.toast('Standing rule saved.')
   } catch {
     await $.ui.toast('The standing rule could not be saved.')
