@@ -92,7 +92,7 @@ function isUnder(path: string, root: string): boolean {
 
 // An absolute (or home) path in the text: not part of a word, a URL or "and/or"
 // ("host:/etc/x" is a path, "https://x" is not).
-const PATH_TOKEN = /(?<![\w./~])~?\/(?!\/)[^\s'"`,;:()<>?!]+/g
+const PATH_TOKEN = /(?<![\w./~])~?(\/+)[^\s'"`,;:()<>?!]+/g
 const OUTSIDE_FORMS = /\$\{?HOME\}?|%USERPROFILE%|file:\/\/|(?<!\w)[A-Za-z]:[\\/]/i
 const DOTS = /(?:^|\/)\.\.(?:\/|$)/
 
@@ -100,7 +100,12 @@ function isOutside(item: ActionItem, root: string): boolean {
   const text = clean(gateText(item))
   if (OUTSIDE_FORMS.test(text)) return true
   const strip = (token: string) => token.replace(/^['"`(]+|[.,;:?!'"`)]+$/g, '')
-  const paths = (text.match(PATH_TOKEN) ?? []).map((token) => token.replace(/[.]+$/, ''))
+  const paths: string[] = []
+  for (const found of text.matchAll(PATH_TOKEN)) {
+    // "scheme://host" is a URL; "host:/path" and "//path" are paths.
+    if ((found[1] ?? '').length >= 2 && text[(found.index ?? 0) - 1] === ':') continue
+    paths.push(found[0].replace(/[.]+$/, ''))
+  }
   for (const token of text.split(/\s+/).map(strip)) if (DOTS.test(token) || /^\.\//.test(token)) paths.push(token)
   if (item.path !== undefined && item.path !== '') paths.push(item.path)
 
@@ -111,7 +116,9 @@ function isOutside(item: ActionItem, root: string): boolean {
 export function ruleHits(item: ActionItem, root: string): Category[] {
   const text = words(gateText(item))
   const hits = new Set<Category>()
-  for (const [category, pattern] of RULES) if (pattern.test(text)) hits.add(category)
+  // Splitting identifiers can only add hits: mixed-case words ("dElEtE") still match unsplit.
+  const plain = clean(gateText(item))
+  for (const [category, pattern] of RULES) if (pattern.test(text) || pattern.test(plain)) hits.add(category)
   if (item.kind === 'sign-off') hits.add('permission')
   if (isOutside(item, root)) hits.add('outside-project')
 

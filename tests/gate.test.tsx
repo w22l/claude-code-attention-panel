@@ -272,3 +272,18 @@ test('an unknown classifier label is not kept in the verdict', async () => {
   expect(verdict.route).toBe('owner')
   expect(verdict.label).toBe(undefined)
 })
+
+// Fix round 2.
+test('mixed-case floor words still hit', () => {
+  expect(hit('Set the pAsSwOrD?')).toContain('credentials')
+  expect(hit('Show PassWord?')).toContain('credentials')
+  expect(hit('dElEtE the repo?')).toContain('irreversible')
+  expect(hit('dePloy now?')).toContain('publish')
+  expect(hit('UpLoad it?')).toContain('publish')
+})
+
+test('paths with doubled slashes are outside, URLs are not paths', () => {
+  expect(hit('Read //etc/passwd?')).toContain('outside-project')
+  expect(hit('Read ///etc/x?')).toContain('outside-project')
+  expect(hit('See https://example.com/x?')).toEqual([])
+})
