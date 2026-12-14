@@ -60,6 +60,9 @@ export function session(on: On, initial?: string, now?: number) {
     // One read of the settings waits for this, with the value as it stood when
     // asked: a test sets it to stand for a store that answers slowly.
     settingsHold: undefined as Promise<void> | undefined,
+    // Asked before every store read, with its key: a promise it returns holds that read,
+    // and the value is taken once it settles.
+    storeHold: undefined as undefined | ((key: string) => Promise<void> | undefined),
     // The next classifier call waits for this, as a slow model would.
     classifyHold: undefined as Promise<void> | undefined,
     // Files other than the list, by absolute path.
@@ -158,6 +161,8 @@ export function session(on: On, initial?: string, now?: number) {
     return { value: undefined }
   })
   on('store.get', async (_, e) => {
+    const wait = world.storeHold?.(e.key)
+    if (wait !== undefined) await wait
     const value = world.store[e.key]
     const hold = world.settingsHold
     if (hold !== undefined && e.key.startsWith('settings:')) {

@@ -5,7 +5,7 @@ import type { LogEntry } from '../types'
 export const LOG_LIMIT = 1000
 // The store is shared by every project: each one's log is also kept under this many characters of JSON.
 export const LOG_BYTES = 256 * 1024
-// A project whose lock and log have not been touched for this long has its log, verdicts and lock dropped.
+// A project whose lock and log have not been touched for this long has its log, verdicts, lock and opinions dropped.
 const STALE_MS = 30 * 24 * 60 * 60 * 1000
 
 const key = (root: string) => `log:${root}`
@@ -78,7 +78,7 @@ export function markOverturned($: EngineInterface, root: string, id: string): Pr
 // dropped, nor anything of the session's own project, nor a project with no time
 // to go by. Best effort: a key that cannot be read or removed is left.
 export async function forgetStale($: EngineInterface, root: string, now: number): Promise<void> {
-  const PREFIXES = ['log:', 'verdicts:', 'lock:']
+  const PREFIXES = ['log:', 'verdicts:', 'lock:', 'opinions:']
   const roots = new Set<string>()
   for (const name of await $.store.keys()) {
     const prefix = PREFIXES.find(p => name.startsWith(p))

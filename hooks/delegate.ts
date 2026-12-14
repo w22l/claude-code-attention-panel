@@ -2,6 +2,7 @@ import type { EngineInterface, ProcessSpawnChunk, ProcessSpawnResult } from 'cla
 
 import type { ActionItem, Persona, Reply } from '../types'
 import { formatOf, isEntry } from './format'
+import { OPINION_INSTRUCTION, parseOpinion } from './opinion'
 
 // The fixed words the delegate is given. Nothing of the item's goes here: the
 // item and the persona reach it only as files.
@@ -56,6 +57,11 @@ export type RunResult = {
 }
 
 type Input = { item: ActionItem; persona: Persona; timeLimitSec: number }
+
+// How one run of the agent went, before its output is judged.
+export type AgentRun =
+  | { kind: 'done'; output: string; durationMs: number }
+  | { kind: 'failed' | 'timeout' | 'invalid'; why: string; durationMs: number; isOpencodeMissing?: boolean }
 
 const invalid = (why: string): Checked => ({ ok: false, outcome: 'invalid', why })
 
@@ -158,14 +164,14 @@ async function openPane($: EngineInterface, progress: string): Promise<string | 
 // stream the panel holds: the answer is taken from there and nowhere else.
 // Each piece is also appended, cleaned, to progress.log for the pane. At the time limit
 // the stream is closed, which kills the child. The pane is closed whatever happened.
-async function delegate($: EngineInterface, dir: string, model: string, limitMs: number): Promise<Ended> {
+async function delegate($: EngineInterface, dir: string, model: string, limitMs: number, instruction: string): Promise<Ended> {
   const progress = `${dir}/progress.log`
   // `tail -f` gives up on a file that is not there yet.
   await $.fs.write(progress, '').catch(() => undefined)
   // opencode runs standalone, with the config inline in OPENCODE_CONFIG_CONTENT
   // (no file Claude could edit) and any config file in the folder ignored.
   const child = $.process.spawn({
-    argv: ['opencode', 'run', '--standalone', '-m', model, '--file', `${dir}/persona.md`, '--file', `${dir}/item.json`, INSTRUCTION],
+    argv: ['opencode', 'run', '--standalone', '-m', model, '--file', `${dir}/persona.md`, '--file', `${dir}/item.json`, instruction],
     cwd: dir,
     env: { OPENCODE_CONFIG_CONTENT: runConfig(model), OPENCODE_DISABLE_PROJECT_CONFIG: '1' },
     input: '',
@@ -239,21 +245,24 @@ async function delegate($: EngineInterface, dir: string, model: string, limitMs:
   }
 }
 
-// Runs one delegate on one item and says how it went. Never rejects: whatever
-// goes wrong comes back as an outcome, so the item can go to the owner.
-export async function runDelegate($: EngineInterface, input: Input): Promise<RunResult> {
+// Runs the agent on one item with the instruction given, up to and including the
+// check that the run files are unchanged. Never rejects: whatever goes wrong
+// comes back as a kind, so the caller can carry on.
+export async function runAgent($: EngineInterface, input: Input & { instruction: string }): Promise<AgentRun> {
   const startedAt = await $.clock.now().catch(() => Date.now())
   const since = async (): Promise<number> => (await $.clock.now().catch(() => Date.now())) - startedAt
-  const failed = async (why: string, isOpencodeMissing = false): Promise<RunResult> => ({
-    outcome: 'failed',
+  const failed = async (why: string, isOpencodeMissing = false): Promise<AgentRun> => ({
+    kind: 'failed',
     why,
     durationMs: await since(),
     ...(isOpencodeMissing ? { isOpencodeMissing } : {}),
   })
   try {
-    const { item, persona, timeLimitSec } = input
+    const { item, persona, timeLimitSec, instruction } = input
     // A model with a leading dash would reach opencode as a flag.
     if (typeof persona.model !== 'string' || persona.model.startsWith('-')) return await failed('bad model')
+    // So would an instruction: opencode would read it as a flag.
+    if (typeof instruction !== 'string' || instruction.startsWith('-')) return await failed('bad instruction')
     const home = await $.env.get('HOME')
     if (typeof home !== 'string' || !home.startsWith('/')) return await failed('HOME is not set to an absolute path')
     const name = String(item.id).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'item'
@@ -276,20 +285,59 @@ export async function runDelegate($: EngineInterface, input: Input): Promise<Run
     for (const [file, text] of Object.entries(written)) await $.fs.write(`${dir}/${file}`, text)
 
     const limitMs = Math.max(1, timeLimitSec) * 1000
-    const ended = await delegate($, dir, persona.model, limitMs)
-    if (ended.kind === 'timeout') return { outcome: 'timeout', why: `no answer within ${timeLimitSec} s`, durationMs: await since() }
+    const ended = await delegate($, dir, persona.model, limitMs, instruction)
+    if (ended.kind === 'timeout') return { kind: 'timeout', why: `no answer within ${timeLimitSec} s`, durationMs: await since() }
     if (ended.kind === 'failed') return await failed(ended.why, ended.isOpencodeMissing === true)
     if (ended.code !== 0) return await failed(ended.code === null ? `opencode was stopped by ${ended.signal ?? 'a signal'}` : `opencode stopped with exit code ${ended.code}`)
     for (const [file, text] of Object.entries(written)) {
-      if ((await $.fs.read(`${dir}/${file}`).catch(() => undefined)) !== text) return { outcome: 'invalid', why: 'run files changed', durationMs: await since() }
+      if ((await $.fs.read(`${dir}/${file}`).catch(() => undefined)) !== text) return { kind: 'invalid', why: 'run files changed', durationMs: await since() }
     }
-    const checked = checkAnswer(ended.output, item)
-    const durationMs = await since()
+    return { kind: 'done', output: ended.output, durationMs: await since() }
+  } catch (error) {
+    return await failed(`the delegate could not be run: ${String(error instanceof Error ? error.message : error)}`)
+  }
+}
+
+// Runs one delegate on one item and says how it went. Never rejects: whatever
+// goes wrong comes back as an outcome, so the item can go to the owner.
+export async function runDelegate($: EngineInterface, input: Input): Promise<RunResult> {
+  const run = await runAgent($, { ...input, instruction: INSTRUCTION })
+  if (run.kind !== 'done') {
+    const { kind, ...rest } = run
+
+    return { outcome: kind, ...rest }
+  }
+  try {
+    const checked = checkAnswer(run.output, input.item)
+    const { durationMs } = run
     if (checked.ok) return { outcome: 'answered', reply: checked.reply, reasoning: checked.reasoning, durationMs }
 
     return { outcome: checked.outcome, why: checked.why, durationMs, ...(checked.reasoning !== undefined ? { reasoning: checked.reasoning } : {}) }
   } catch (error) {
-    return await failed(`the delegate could not be run: ${String(error instanceof Error ? error.message : error)}`)
+    return { outcome: 'failed', why: `the delegate could not be run: ${String(error instanceof Error ? error.message : error)}`, durationMs: run.durationMs }
+  }
+}
+
+export type OpinionRun =
+  | { outcome: 'answered'; leaning: string; reasons: string; durationMs: number }
+  | { outcome: 'invalid' | 'timeout' | 'failed'; why: string; durationMs: number; isOpencodeMissing?: boolean }
+
+// Asks the persona for its leaning on one item, with the same run as a delegate's.
+// Never rejects. The leaning and reasons come back cleaned of control characters.
+export async function runOpinion($: EngineInterface, input: Input): Promise<OpinionRun> {
+  const run = await runAgent($, { ...input, instruction: OPINION_INSTRUCTION })
+  if (run.kind !== 'done') {
+    const { kind, ...rest } = run
+
+    return { outcome: kind, ...rest }
+  }
+  try {
+    const parsed = parseOpinion(run.output)
+    if (parsed.ok) return { outcome: 'answered', leaning: parsed.leaning, reasons: parsed.reasons, durationMs: run.durationMs }
+
+    return { outcome: 'invalid', why: parsed.why, durationMs: run.durationMs }
+  } catch (error) {
+    return { outcome: 'failed', why: `the opinion could not be read: ${String(error instanceof Error ? error.message : error)}`, durationMs: run.durationMs }
   }
 }
 
