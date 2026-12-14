@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { INSTRUCTION, POLICY, checkAnswer, runConfig, runDelegate, sweepRuns } from '../hooks/delegate'
+import { INSTRUCTION, POLICY, checkAnswer, runAgent, runConfig, runDelegate, sweepRuns } from '../hooks/delegate'
 import { DEFAULTS } from '../hooks/personas'
 import type { ActionItem, Persona } from '../types'
 import { fakeEngine, ran, settle, silent, streamed, unstartable } from './fake-engine'
@@ -332,6 +332,14 @@ test('the spawn gets the policy and absolute paths', async () => {
       input: '',
     },
   ])
+})
+
+test('runAgent hands back the output and uses the instruction it is given', async () => {
+  const fake = paneFake(['{"x":1}\n'])
+  const run = await runAgent(fake.engine, { item: CHOICE, persona: PERSONA, timeLimitSec: 300, instruction: 'HELLO' })
+  expect(run.kind).toBe('done')
+  if (run.kind === 'done') expect(run.output).toContain('{"x":1}')
+  expect(fake.spawns[0]?.argv.at(-1)).toBe('HELLO')
 })
 
 test('the run config goes inline in the environment', async () => {
