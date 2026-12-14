@@ -10,6 +10,25 @@ export const MAX_OPINIONS = 100
 const MAX_LEANING = 120
 const MAX_REASONS = 600
 
+// cyrb53: a 53-bit string hash, as 14 hex digits.
+function cyrb53(text: string, seed: number): string {
+  let h1 = 0xdeadbeef ^ seed
+  let h2 = 0x41c6ce57 ^ seed
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i)
+    h1 = Math.imul(h1 ^ ch, 2654435761)
+    h2 = Math.imul(h2 ^ ch, 1597334677)
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, '0')
+}
+
+// What an opinion keeps of the item's fingerprint and of the pane's text: two 53-bit
+// hashes (28 hex digits), so a long item costs the store no more than a short one.
+export const hash = (text: string): string => cyrb53(text, 0) + cyrb53(text, 1)
+
 export type Parsed = { ok: true; leaning: string; reasons: string } | { ok: false; why: string }
 
 const key = (root: string) => `opinions:${root}`
@@ -19,7 +38,7 @@ const key = (root: string) => `opinions:${root}`
 // paragraph separator becomes a space, then runs of spaces collapse and the ends are trimmed.
 const clean = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/ {2,}/g, ' ').trim()
 const MAX_PERSONA = 64
-const MAX_SEEN = 2000
+const MAX_HASH = 64
 
 function field(value: unknown, name: string, max: number): { ok: true; text: string } | { ok: false; why: string } {
   const text = clean(value as string)
@@ -68,7 +87,7 @@ export async function loadOpinions($: EngineInterface, root: string): Promise<Re
     const reasons = field(e.reasons, 'reasons', MAX_REASONS)
     if (!leaning.ok || !reasons.ok) continue
     const persona = clean(e.persona)
-    if (persona.length > MAX_PERSONA || e.seen.length > MAX_SEEN) continue
+    if (persona.length > MAX_PERSONA || e.fp.length > MAX_HASH || e.seen.length > MAX_HASH) continue
     kept[id] = { fp: e.fp, seen: e.seen, persona, leaning: leaning.text, reasons: reasons.text, at: e.at }
   }
 
@@ -98,3 +117,4 @@ export function editOpinions($: EngineInterface, root: string, edit: (all: Recor
 
   return run
 }
+

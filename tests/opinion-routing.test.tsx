@@ -5,7 +5,8 @@ import type { ActionItem, DelegationView, LogEntry, Opinion, Settings } from '..
 import { INSTRUCTION, runAgent, runOpinion } from '../hooks/delegate'
 import { fingerprint } from '../hooks/gate'
 import { markOverturned } from '../hooks/log'
-import { OPINION_INSTRUCTION } from '../hooks/opinion'
+import { formatOf } from '../hooks/format'
+import { OPINION_INSTRUCTION, hash, loadOpinions } from '../hooks/opinion'
 import { DEFAULT_MODEL, STARTERS } from '../hooks/personas'
 import { fakeEngine, ran as fakeRan, streamed } from './fake-engine'
 import { ADD, FILE, PANE, START, list, saved, session } from './world'
@@ -84,6 +85,17 @@ const add = async ($: unknown, world: World, item: Entry) => {
 
 // Which item a spawn was for, from the run folder in its argv.
 const itemOf = (argv: string[]): string => /runs\/(.+)-\d+\/item\.json$/.exec(argv.find(a => a.endsWith('/item.json')) ?? '')?.[1] ?? ''
+// What the pane reads an item as (register.tsx's shownOf), for a comment stored by hand.
+const shownOf = (item: ActionItem): string => JSON.stringify([item.kind, item.title, item.detail, item.path, item.recommendation, formatOf(item)])
+const storedFor = (item: Entry, extra: Partial<Opinion> = {}): Opinion => ({
+  fp: hash(fingerprint(item as ActionItem)),
+  seen: hash(shownOf(item as ActionItem)),
+  persona: 'generalist',
+  leaning: 'Option a',
+  reasons: 'It is simpler.',
+  at: new Date(NOW - 60_000).toISOString(),
+  ...extra,
+})
 const kindOf = (argv: string[]): string => (argv.at(-1) === OPINION_INSTRUCTION ? 'opinion' : argv.at(-1) === INSTRUCTION ? 'delegate' : 'other')
 
 test('pressing the button runs opencode with the opinion instruction and shows the comment', async ($, on) => {
@@ -98,8 +110,8 @@ test('pressing the button runs opencode with the opinion instruction and shows t
   expect(spawns[0]?.at(-1)).toBe(OPINION_INSTRUCTION)
   expect(spawns[0]?.slice(0, 5)).toEqual(['opencode', 'run', '--standalone', '-m', DEFAULT_MODEL])
   const stored = opinionsOf(world)['pick-db']
-  expect(stored).toMatchObject({ persona: 'generalist', leaning: 'Postgres', reasons: 'It is the team standard.', fp: fingerprint(DB as ActionItem) })
-  expect(typeof stored?.seen).toBe('string')
+  expect(stored).toMatchObject({ persona: 'generalist', leaning: 'Postgres', reasons: 'It is the team standard.', fp: hash(fingerprint(DB as ActionItem)) })
+  expect(stored?.seen).toBe(hash(shownOf(DB as ActionItem)))
   expect(typeof stored?.at).toBe('string')
   expect((await view($)).opinions?.['pick-db']).toMatchObject({ state: 'done', persona: 'generalist', text: 'Postgres. It is the team standard.' })
   // Nothing reaches Claude, the list or the item.
@@ -446,5 +458,118 @@ test('a run that throws toasts, logs failed, leaves nothing waiting and delegati
   await world.clock.advance(1000)
   expect(spawns.map(itemOf)).toEqual(['b', 'a'])
   expect(Object.keys(opinionsOf(world)).sort()).toEqual(['a', 'b'])
+  await ui.unmount()
+})
+
+test('a stored comment reaches the pane after a restart', async ($, on) => {
+  const { world } = opinions($, on, { initial: list(asked('a'), asked('b')) })
+  world.store[`opinions:${ROOT}`] = { a: storedFor(asked('a')) }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+
+  expect((await view($)).opinions?.a).toEqual({ state: 'done', persona: 'generalist', text: 'Option a. It is simpler.', at: new Date(NOW - 60_000).toISOString() })
+  expect((await view($)).opinions?.b).toBeUndefined()
+})
+
+test('a stored comment is dropped once its item is answered, with delegation off', async ($, on) => {
+  const { world } = opinions($, on, { initial: list(DB), isAuto: true, settings: { mode: 'off' } })
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'opinion:pick-db' })
+  await world.clock.advance(1000)
+  expect(opinionsOf(world)['pick-db']).toBeDefined()
+
+  await ui.press({ key: 'pick:pick-db:1' })
+  await world.clock.advance(5000)
+  expect(opinionsOf(world)['pick-db']).toBeUndefined()
+  expect((await view($)).opinions?.['pick-db']).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a stored comment is dropped once its item is reworded, even only in its recommended option', async ($, on) => {
+  const { world } = opinions($, on, { initial: list(asked('a'), asked('b'), asked('c')) })
+  world.store[`opinions:${ROOT}`] = { a: storedFor(asked('a')), b: storedFor(asked('b')), c: storedFor(asked('c')) }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(Object.keys((await view($)).opinions ?? {}).sort()).toEqual(['a', 'b', 'c'])
+
+  await add($, world, { id: 'a', kind: 'decision', title: 'Which name for the helper now?', answer_type: 'choice', options: ['a', 'b'] })
+  await add($, world, { id: 'b', kind: 'decision', title: 'Which name for b?', answer_type: 'choice', options: ['a', 'b'], recommended: ['b'] })
+  await world.clock.advance(5000)
+
+  expect(Object.keys(opinionsOf(world))).toEqual(['c'])
+  expect(Object.keys((await view($)).opinions ?? {})).toEqual(['c'])
+})
+
+test('a stored comment is kept while the list cannot be read', async ($, on) => {
+  const { world } = opinions($, on, { initial: list(asked('a')) })
+  world.store[`opinions:${ROOT}`] = { a: storedFor(asked('a')) }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.readFailure = 'EIO: i/o error'
+  await world.clock.advance(15000)
+
+  expect(Object.keys(opinionsOf(world))).toEqual(['a'])
+  expect((await view($)).opinions?.a?.state).toBe('done')
+})
+
+test('a comment on an item with a long detail survives a reload', async ($, on) => {
+  const long = { ...asked('long'), detail: 'd'.repeat(5000) }
+  const { world } = opinions($, on, { initial: list(long), isAuto: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'opinion:long' })
+  await world.clock.advance(1000)
+  await world.clock.advance(10000)
+
+  const stored = opinionsOf(world).long
+  expect(stored?.seen.length).toBeLessThanOrEqual(64)
+  expect(stored?.fp.length).toBeLessThanOrEqual(64)
+  const fake = fakeEngine()
+  await fake.store.set(`opinions:${ROOT}`, world.store[`opinions:${ROOT}`])
+  expect(Object.keys(await loadOpinions(fake.engine, ROOT))).toEqual(['long'])
+  expect((await view($)).opinions?.long?.state).toBe('done')
+  await ui.unmount()
+})
+
+test('after a failed Ask again the old comment shows again', async ($, on) => {
+  const { world, finish } = opinions($, on, { initial: list(asked('a')) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'opinion:a' })
+  await world.clock.advance(100)
+  await finish(0, { output: leaning('Option a', 'It is simpler.') })
+  expect((await view($)).opinions?.a).toMatchObject({ state: 'done', text: 'Option a. It is simpler.' })
+
+  await ui.press({ key: 'opinion:a' })
+  await world.clock.advance(100)
+  expect((await view($)).opinions?.a?.state).toBe('thinking')
+  await finish(1, { output: 'oops\n', code: 1 })
+  await world.clock.advance(1000)
+
+  expect((await view($)).opinions?.a).toMatchObject({ state: 'done', text: 'Option a. It is simpler.' })
+  expect(opinionsOf(world).a?.leaning).toBe('Option a')
+  await ui.unmount()
+})
+
+test('a waiting request whose item was answered is dropped and frees its slot', async ($, on) => {
+  const ids = ['r', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6']
+  const { world, spawns, finish } = opinions($, on, { initial: list(...ids.map(id => asked(id))) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+  for (const id of ids.slice(0, 6)) {
+    await ui.press({ key: `opinion:${id}` })
+    await world.clock.advance(10)
+  }
+  await ui.press({ key: 'pick:w1:0' })
+  await world.clock.advance(5000)
+  expect((await view($)).opinions?.w1).toBeUndefined()
+
+  await ui.press({ key: 'opinion:w6' })
+  await world.clock.advance(10)
+  expect(world.toasts).not.toContain('Too many second opinions waiting.')
+  expect((await view($)).opinions?.w6?.state).toBe('waiting')
+  await finish(0)
+  expect(spawns.map(itemOf)).toEqual(['r', 'w2'])
   await ui.unmount()
 })

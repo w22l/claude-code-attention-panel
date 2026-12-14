@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { forgetStale } from '../hooks/log'
-import { MAX_OPINIONS, OPINION_INSTRUCTION, editOpinions, loadOpinions, parseOpinion } from '../hooks/opinion'
+import { MAX_OPINIONS, OPINION_INSTRUCTION, editOpinions, hash, loadOpinions, parseOpinion } from '../hooks/opinion'
 import type { Opinion } from '../types'
 import { fakeEngine } from './fake-engine'
 
@@ -150,12 +150,23 @@ test('ids like constructor, toString and __proto__ are ordinary ids', async () =
   expect(Object.keys(await loadOpinions(fake.engine, '/b'))).toEqual([])
 })
 
-test('a stored persona over 64 or seen over 2000 characters drops the entry', async () => {
+test('a stored persona, fp or seen over 64 characters drops the entry', async () => {
   const fake = fakeEngine()
   await fake.store.set('opinions:/a', {
-    ok: { ...one(1), persona: 'p'.repeat(64), seen: 's'.repeat(2000) },
+    ok: { ...one(1), persona: 'p'.repeat(64), fp: 'f'.repeat(64), seen: 's'.repeat(64) },
     persona: { ...one(2), persona: 'p'.repeat(65) },
-    seen: { ...one(3), seen: 's'.repeat(2001) },
+    seen: { ...one(3), seen: 's'.repeat(65) },
+    fp: { ...one(4), fp: 'f'.repeat(65) },
   })
   expect(Object.keys(await loadOpinions(fake.engine, '/a'))).toEqual(['ok'])
+})
+
+test('hash is short, fixed and tells texts apart', () => {
+  const long = 'x'.repeat(5000)
+  expect(hash(long)).toBe(hash(long))
+  expect(hash(long).length).toBeLessThanOrEqual(64)
+  expect(hash(long)).toMatch(/^[0-9a-f]+$/)
+  expect(hash(long)).not.toBe(hash(`${long}y`))
+  expect(hash('a')).not.toBe(hash('b'))
+  expect(hash('')).not.toBe(hash(' '))
 })

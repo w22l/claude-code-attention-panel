@@ -1,12 +1,12 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { ActionItem, DelegationView, LogEntry, OpinionView, Persona, Reply, Settings, StandingRule, Verdict } from '../types'
+import type { ActionItem, DelegationView, LogEntry, Opinion, OpinionView, Persona, Reply, Settings, StandingRule, Verdict } from '../types'
 import { runDelegate, runOpinion, sweepRuns } from './delegate'
 import { formatOf } from './format'
 import { fingerprint, judge } from './gate'
 import { appendLog, forgetStale } from './log'
-import { editOpinions } from './opinion'
+import { editOpinions, hash, loadOpinions } from './opinion'
 import { claimLock, DEFAULTS, editSettings, loadPersonas, LOCK_STALE_MS, loadSettings } from './personas'
 
 // What the pane shows of delegation in this session.
@@ -119,8 +119,12 @@ const TOO_MANY_OPINIONS = 'Too many second opinions waiting.'
 const opinionQueue: OpinionJob[] = []
 // The id of the request taken off the queue and not yet ended.
 let opinionInFlight: string | undefined
-// What the pane shows of each item's second opinion in this session, by id (a Map: any id is a key).
+// The requests waiting or running, as the pane shows them, by id (a Map: any id is a key).
 const opinionViews = new Map<string, OpinionView>()
+// The comments in the store, as last read or written, by id: shown under their items.
+let storedOpinions = new Map<string, Opinion>()
+// Counts the session's writes of a comment, so a read that began before one does not hide it.
+let opinionWrites = 0
 // Starts the pump over the session's engine, which lives as long as the session.
 let kickPump: (() => void) | undefined
 
@@ -210,6 +214,16 @@ async function release($: EngineInterface, root: string, job: Job): Promise<void
   }).catch(() => undefined)
 }
 
+// The stored comments, with the requests waiting or running on top: a press of Ask again
+// shows `waiting…` in place of the old comment, which comes back if the new run fails.
+function opinionsShown(): { opinions?: Record<string, OpinionView> } {
+  const shown = new Map<string, OpinionView>()
+  for (const [id, one] of storedOpinions) shown.set(id, { state: 'done', persona: one.persona, text: `${one.leaning}. ${one.reasons}`, at: one.at })
+  for (const [id, live] of opinionViews) shown.set(id, live)
+
+  return shown.size > 0 ? { opinions: Object.fromEntries(shown) } : {}
+}
+
 async function mirror($: EngineInterface): Promise<void> {
   const escalated = Object.entries(escalations).filter(([id]) => reasons[id] === ESCALATED)
   const next: DelegationView = {
@@ -222,7 +236,7 @@ async function mirror($: EngineInterface): Promise<void> {
     ...(pausedBy ? { pausedBy } : {}),
     ...(isElsewhere ? { isElsewhere } : {}),
     ...(running ? { running } : {}),
-    ...(opinionViews.size > 0 ? { opinions: Object.fromEntries(opinionViews) } : {}),
+    ...opinionsShown(),
   }
   if (JSON.stringify(await read($, delegation)) !== JSON.stringify(next)) await update($, delegation, () => next)
   if (told !== next.mode) {
@@ -337,6 +351,8 @@ async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
   if (!isReady) await init($, deps)
   if (!isReady) return
   const root = await deps.root()
+  // Before any early return: comments are kept up to date with delegation off too.
+  await refreshOpinions($, deps, root).catch(() => undefined)
   const settings = await loadSettings($, root)
   shown = settings
   if (settings.mode === 'off') {
@@ -605,7 +621,7 @@ async function pump($: EngineInterface, deps: RouterDeps): Promise<void> {
 const plain = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/ {2,}/g, ' ').trim()
 
 async function toastOpinionFailure($: EngineInterface, why: string, isOpencodeMissing = false): Promise<void> {
-  const text = isOpencodeMissing ? 'opencode was not found.' : `Second opinion failed: ${plain(why).slice(0, TOAST_CLIP)}`
+  const text = isOpencodeMissing ? 'opencode was not found.' : `Second opinion failed: ${Array.from(plain(why)).slice(0, TOAST_CLIP).join('')}`
   try {
     await $.ui.toast(text)
   } catch {
@@ -627,7 +643,7 @@ async function pumpOpinion($: EngineInterface, deps: RouterDeps, request: Opinio
     if (root !== undefined) await note($, root, { id: request.id, title: request.item.title, route: 'opinion', persona: request.persona, outcome: 'failed', why })
   } finally {
     opinionInFlight = undefined
-    if (opinionViews.get(request.id)?.state !== 'done') opinionViews.delete(request.id)
+    opinionViews.delete(request.id)
     await mirror($).catch(() => undefined)
   }
 }
@@ -672,12 +688,54 @@ async function runOpinionJob($: EngineInterface, deps: RouterDeps, request: Opin
     return
   }
   const at = new Date(await $.clock.now()).toISOString()
-  const { leaning, reasons } = result
+  // Hashes, not text: a long item costs the store no more than a short one. A new comment replaces the old.
+  const stored: Opinion = { fp: hash(request.fp), seen: hash(request.seen), persona: persona.name, leaning: result.leaning, reasons: result.reasons, at }
+  // Residual: the item may change between the check above and this write; the next pass drops it then.
   await editOpinions($, root, all => {
-    all[request.id] = { fp: request.fp, seen: request.seen, persona: persona.name, leaning, reasons, at }
+    all[request.id] = stored
   })
-  opinionViews.set(request.id, { state: 'done', persona: persona.name, text: `${leaning}. ${reasons}`, at })
+  opinionWrites += 1
+  storedOpinions.set(request.id, stored)
   await note($, root, { ...entry, outcome: 'answered', reasoning })
+}
+
+// Every pass: reads the stored comments for the pane and, while the list can be read,
+// drops those whose item is gone, done, answered or reworded (by `fp` and `seen`), and
+// the waiting requests whose item changed. A list that is missing or broken prunes nothing.
+async function refreshOpinions($: EngineInterface, deps: RouterDeps, root: string): Promise<void> {
+  const writes = opinionWrites
+  let stored = await loadOpinions($, root)
+  if (await deps.isListRead()) {
+    // A press, and a comment, names the first item with an id.
+    const firsts = new Map<string, ActionItem>()
+    for (const item of await deps.items()) if (!firsts.has(item.id)) firsts.set(item.id, item)
+    const openNow = (id: string): ActionItem | undefined => {
+      const item = firsts.get(id)
+
+      return item && !item.done && !item.response ? item : undefined
+    }
+    const isCurrent = (id: string, one: Opinion): boolean => {
+      const item = openNow(id)
+
+      return item !== undefined && hash(fingerprint(item)) === one.fp && hash(deps.shownOf(item)) === one.seen
+    }
+    for (let i = opinionQueue.length - 1; i >= 0; i--) {
+      const request = opinionQueue[i]!
+      const item = openNow(request.id)
+      if (item && fingerprint(item) === request.fp && deps.shownOf(item) === request.seen) continue
+      opinionQueue.splice(i, 1)
+      opinionViews.delete(request.id)
+    }
+    if (Object.entries(stored).some(([id, one]) => !isCurrent(id, one))) {
+      // Checked again inside the turn: a comment written meanwhile for the item as it is now stays.
+      await editOpinions($, root, all => {
+        for (const [id, one] of Object.entries(all)) if (!isCurrent(id, one)) delete all[id]
+      })
+      stored = await loadOpinions($, root)
+    }
+  }
+  // A comment written while this read was under way is newer than what was read: the next pass takes it.
+  if (writes === opinionWrites) storedOpinions = new Map(Object.entries(stored))
 }
 
 // The owner asks for a second opinion on an item. Returns a toast to show, or undefined.
