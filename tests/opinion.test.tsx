@@ -170,3 +170,17 @@ test('hash is short, fixed and tells texts apart', () => {
   expect(hash('a')).not.toBe(hash('b'))
   expect(hash('')).not.toBe(hash(' '))
 })
+
+test('Gemini G6: a stored entry with an empty persona, or an at that is too long or not a date, is dropped', async () => {
+  const fake = fakeEngine()
+  await fake.store.set('opinions:/g6', {
+    good: one(1),
+    blank: { ...one(2), persona: '' },
+    format: { ...one(3), persona: '​\u0007  ' },
+    long: { ...one(4), at: `${new Date(0).toISOString()}${' '.repeat(64)}` },
+    huge: { ...one(5), at: 'x'.repeat(100_000) },
+    notDate: { ...one(6), at: 'yesterday-ish' },
+  })
+
+  expect(Object.keys(await loadOpinions(fake.engine, '/g6'))).toEqual(['good'])
+})

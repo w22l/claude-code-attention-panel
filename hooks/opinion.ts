@@ -39,6 +39,7 @@ const key = (root: string) => `opinions:${root}`
 const clean = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/ {2,}/g, ' ').trim()
 const MAX_PERSONA = 64
 const MAX_HASH = 64
+const MAX_AT = 64
 
 function field(value: unknown, name: string, max: number): { ok: true; text: string } | { ok: false; why: string } {
   const text = clean(value as string)
@@ -87,7 +88,9 @@ export async function loadOpinions($: EngineInterface, root: string): Promise<Re
     const reasons = field(e.reasons, 'reasons', MAX_REASONS)
     if (!leaning.ok || !reasons.ok) continue
     const persona = clean(e.persona)
-    if (persona.length > MAX_PERSONA || e.fp.length > MAX_HASH || e.seen.length > MAX_HASH) continue
+    if (persona === '' || persona.length > MAX_PERSONA || e.fp.length > MAX_HASH || e.seen.length > MAX_HASH) continue
+    // An ISO time is 24 characters: a longer `at`, or one that is not a date, is not one this mod wrote.
+    if (e.at.length > MAX_AT || Number.isNaN(Date.parse(e.at))) continue
     kept[id] = { fp: e.fp, seen: e.seen, persona, leaning: leaning.text, reasons: reasons.text, at: e.at }
   }
 

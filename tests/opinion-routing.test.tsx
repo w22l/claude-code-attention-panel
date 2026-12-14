@@ -719,3 +719,12 @@ test('Gemini G3: an opinion that ends after a second start stores nothing, shows
   expect(world.prompts).toEqual([])
   await ui.unmount()
 })
+
+test('Gemini G6: a stored comment with a blank persona or a bad date never reaches the pane', async ($, on) => {
+  const { world } = opinions($, on, { initial: list(asked('a'), asked('b'), asked('c')) })
+  world.store[`opinions:${ROOT}`] = { a: storedFor(asked('a'), { persona: '​' }), b: storedFor(asked('b'), { at: 'not a date' }), c: storedFor(asked('c')) }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+
+  expect(Object.keys((await view($)).opinions ?? {})).toEqual(['c'])
+})
