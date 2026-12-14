@@ -410,3 +410,41 @@ test('runOpinion reads the leaning, and an instruction that starts with a dash i
   expect(await runAgent(fake.engine, { item, persona, timeLimitSec: 30, instruction: '--help' })).toMatchObject({ kind: 'failed', why: 'bad instruction' })
   expect(fake.spawns.length).toBe(spawned)
 })
+
+test('a run that throws toasts, logs failed, leaves nothing waiting and delegation alone', async ($, on) => {
+  const { world, spawns } = opinions($, on, { initial: list(asked('a'), asked('b')), settings: { mode: 'partial' }, isAuto: true })
+  let isFailing = true
+  // The press reads no personas; the run does, and its first read fails.
+  world.store = new Proxy(world.store, {
+    get(target, key) {
+      if (key === 'personas' && isFailing) {
+        isFailing = false
+        throw new Error('store unavailable')
+      }
+
+      return target[key as string]
+    },
+  })
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'opinion:a' })
+  await world.clock.advance(1000)
+
+  expect(spawns.length).toBe(0)
+  expect(world.toasts.filter(t => t.startsWith('Second opinion failed: ')).length).toBe(1)
+  expect(logOf(world).filter(e => e.route === 'opinion')).toEqual([expect.objectContaining({ id: 'a', route: 'opinion', outcome: 'failed' })])
+  const state = await view($)
+  expect(state.opinions).toBeUndefined()
+  expect(state.pausedBy).toBeUndefined()
+  expect(state.count).toBe(0)
+
+  // Nothing is left held: the same item and another can be asked again.
+  await ui.press({ key: 'opinion:b' })
+  await world.clock.advance(1000)
+  await ui.press({ key: 'opinion:a' })
+  await world.clock.advance(1000)
+  expect(spawns.map(itemOf)).toEqual(['b', 'a'])
+  expect(Object.keys(opinionsOf(world)).sort()).toEqual(['a', 'b'])
+  await ui.unmount()
+})
