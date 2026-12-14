@@ -1,6 +1,6 @@
 # Second opinion (0.7.0)
 
-Date: 2026-12-14. Status: draft for the owner's approval. No product code is written before that approval.
+Date: 2026-12-14. Status: approved by the owner, 2026-12-14.
 
 ## Intent
 
