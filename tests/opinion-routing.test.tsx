@@ -40,11 +40,24 @@ type Ending = { output?: string; code?: number }
 function opinions($: unknown, on: Parameters<typeof session>[0], options: { initial?: string; settings?: Entry; isAuto?: boolean } = {}) {
   const initial = options.initial ?? '[]'
   const world = session(on, initial, NOW)
-  on('state.set', (_, e, next) => {
+  // Armed, the next write of the delegation view waits until `releaseWrite`.
+  let isWriteArmed = false
+  let releaseWrite: (() => void) | undefined
+  on('state.set', async (_, e, next) => {
     const write = e as { plugin?: string; key?: string; value?: { value?: unknown } }
-    if (write.plugin === 'attention-panel' && write.key === 'delegation') views.set($ as object, write.value?.value as DelegationView)
+    const isView = write.plugin === 'attention-panel' && write.key === 'delegation'
+    if (isView && isWriteArmed) {
+      isWriteArmed = false
+      await new Promise<void>(resolve => {
+        releaseWrite = resolve
+      })
+    }
+    const out = await next(e)
+    // Kept only once it landed: a write that another one beat (its version missed) is not the view.
+    const landed = (out as { value?: { isSet?: boolean } } | undefined)?.value?.isSet !== false
+    if (isView && landed) views.set($ as object, write.value?.value as DelegationView)
 
-    return next(e)
+    return out
   })
   world.store[`settings:${ROOT}`] = { mode: 'off', timeLimitSec: LIMIT, ...options.settings }
   world.exec = argv => {
@@ -75,7 +88,15 @@ function opinions($: unknown, on: Parameters<typeof session>[0], options: { init
     await world.clock.advance(100)
   }
 
-  return { world, spawns, finish, initial }
+  const holdWrite = {
+    arm: () => {
+      isWriteArmed = true
+    },
+    isHeld: () => releaseWrite !== undefined,
+    release: () => releaseWrite?.(),
+  }
+
+  return { world, spawns, finish, initial, holdWrite }
 }
 
 const add = async ($: unknown, world: World, item: Entry) => {
@@ -727,4 +748,74 @@ test('Gemini G6: a stored comment with a blank persona or a bad date never reach
   await world.clock.advance(5000)
 
   expect(Object.keys((await view($)).opinions ?? {})).toEqual(['c'])
+})
+
+test('Gemini G1 (write held): a mirror whose write lands after a later one writes the latest state', async ($, on) => {
+  const { world, spawns, holdWrite } = opinions($, on, { initial: list(DB), isAuto: true })
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+  await world.clock.advance(100)
+  // The press's mirror reaches its write and waits there; the run starts, ends and writes its comment meanwhile.
+  holdWrite.arm()
+  await ui.press({ key: 'opinion:pick-db' })
+  await world.clock.advance(1000)
+  expect(holdWrite.isHeld()).toBe(true)
+  expect(spawns.length).toBe(1)
+  expect((await view($)).opinions?.['pick-db']?.state).toBe('done')
+
+  holdWrite.release()
+  await world.clock.advance(100)
+  expect((await view($)).opinions?.['pick-db']).toMatchObject({ state: 'done', text: 'Postgres. It is the team standard.' })
+  await ui.unmount()
+})
+
+test('Gemini G2 (same id): a fresh comment that replaced the stale one before the edit turn survives it', async ($, on) => {
+  const A1 = asked('a')
+  const A2 = { ...A1, title: 'Which name for a, now?' }
+  // The list already reads the reworded a.
+  const { world } = opinions($, on, { initial: list(A2) })
+  const hold = opinionReads(world)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  // A comment for a's old wording: stale when the next pass checks. That pass's edit (its second read) waits.
+  world.store[`opinions:${ROOT}`] = { a: storedFor(A1) }
+  hold.arm(2)
+  await world.clock.advance(5000)
+  expect(hold.isHeld()).toBe(true)
+
+  // Before the edit runs, a fresh comment for the item as it reads now replaces the stale one.
+  const fresh = storedFor(A2, { leaning: 'Option b', reasons: 'It reads better now.' })
+  world.store[`opinions:${ROOT}`] = { a: fresh }
+  hold.release()
+  await world.clock.advance(100)
+
+  expect(opinionsOf(world).a).toEqual(fresh)
+})
+
+test('Gemini G5 (same id): a comment written for an id after the pass pruned that id\'s stale one stays on the pane', async ($, on) => {
+  const A1 = asked('a')
+  const A2 = { ...A1, title: 'Which name for a, now?' }
+  const { world, finish } = opinions($, on, { initial: list(A2) })
+  const hold = opinionReads(world)
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+  await world.clock.advance(5000)
+  // A run for the reworded a is under way.
+  await ui.press({ key: 'opinion:a' })
+  await world.clock.advance(100)
+  // The next pass finds a's old comment stale and deletes it; its read after the edit (the third) waits.
+  world.store[`opinions:${ROOT}`] = { a: storedFor(A1) }
+  hold.arm(3)
+  await world.clock.advance(5000)
+  expect(hold.isHeld()).toBe(true)
+  expect(opinionsOf(world).a).toBeUndefined()
+
+  // Meanwhile the run ends and writes a's fresh comment.
+  await finish(0, { output: leaning('Option b', 'It reads better now.') })
+  expect(opinionsOf(world).a?.leaning).toBe('Option b')
+  hold.release()
+  await world.clock.advance(100)
+
+  expect((await view($)).opinions?.a).toMatchObject({ state: 'done', text: 'Option b. It reads better now.' })
+  await ui.unmount()
 })

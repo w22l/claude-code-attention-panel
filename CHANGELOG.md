@@ -11,7 +11,7 @@ Second opinion. Ask your active persona which way an open item leans, and why. N
 - A comment does not count against the delegate budget, and a failed one never pauses delegation. A failure shows a toast.
 - Items kept for you (credentials, irreversible actions, publishing, spending, outside the project) can be sent on request. With a cloud persona the item's text goes to that provider; with the local default it stays on your machine.
 - Each run is logged as an `opinion` entry in `/attention log`.
-- 311 tests in all; every 0.6.0 test still passes.
+- 314 tests in all; every 0.6.0 test still passes.
 
 ## 0.6.0
 
