@@ -261,3 +261,23 @@ test('C3: stored comments reach the pane when the list could not be read at sess
 
   expect(latest?.opinions?.a).toMatchObject({ state: 'done', text: 'Yes. Why.' })
 })
+
+test('G4: a closed item ahead of an open one with the same id leaves the open one its button, and its comment is kept', async ($, on) => {
+  const X: Entry = { id: 'x', kind: 'sign-off', title: 'Open x' }
+  const { world, spawns } = opinions(on, list({ ...X, title: 'Closed x', done: true }, X))
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+
+  expect((await ui.findAll({ key: 'opinion:x' })).length).toBe(1)
+  await ui.press({ key: 'opinion:x' })
+  await world.clock.advance(1000)
+  expect(spawns.length).toBe(1)
+  expect((world.store['opinions:/proj'] as Record<string, unknown> | undefined)?.x).toBeDefined()
+  // Routing passes come and go: the comment stays, in the store and under the open item.
+  await world.clock.advance(12_000)
+  expect((world.store['opinions:/proj'] as Record<string, unknown> | undefined)?.x).toBeDefined()
+  expect(await commentOf(ui)).toEqual(['Second opinion from generalist (today): Postgres. It is the team standard.'])
+  expect(world.prompts).toEqual([])
+  expect(saved(world)[1]?.response).toBeUndefined()
+  await ui.unmount()
+})

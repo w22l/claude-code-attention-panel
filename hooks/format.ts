@@ -71,3 +71,8 @@ export function formatOf(item: ActionItem): Format {
 
   return { ...plain, type: 'none' }
 }
+
+// The item a Second opinion names: the first open item with the id. A closed item
+// ahead of it with the same id does not take its button. The pane and the router
+// both ask this, so a press, a run and a kept comment name the same item.
+export const firstOpenOf = (items: readonly ActionItem[], id: string): ActionItem | undefined => items.find(item => item.id === id && !item.done)

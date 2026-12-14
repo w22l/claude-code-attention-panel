@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { ActionItem, AnswerSpec, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
-import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, formatOf, isEntry, readAnswer, text } from './format'
+import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, firstOpenOf, formatOf, isEntry, readAnswer, text } from './format'
 import { markOverturned } from './log'
 import { hash } from './opinion'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
@@ -1072,6 +1072,8 @@ export const register: Register = (on, options) => {
     }
     // Of items sharing an id only the first is drawn with buttons: a press names an id.
     const isFirst = (item: ActionItem): boolean => state.items.find(one => one.id === item.id) === item
+    // A Second opinion names the first open item with the id, as the router does: a closed item ahead of it does not take its button.
+    const isAskable = (item: ActionItem): boolean => firstOpenOf(state.items, item.id) === item && !item.response
     // The item that holds the ring, while the pane has the keyboard and the item can still be answered.
     const held = hasKeyboard ? shown.find(item => item.id === ring && isFirst(item) && !item.response) : undefined
     // A hotkey only on the held item's controls, so a key can never answer another item.
@@ -1371,7 +1373,7 @@ export const register: Register = (on, options) => {
                       <Text dimColor>{dv.escalations[item.id]}</Text>
                     )}
                     {isFirst(item) && (item.response ? answered(item) : controls(item))}
-                    {isFirst(item) && !item.response && (
+                    {isAskable(item) && (
                       <Box flexDirection="row">
                         <Button
                           key={`opinion:${item.id}`}
@@ -1382,7 +1384,7 @@ export const register: Register = (on, options) => {
                         />
                       </Box>
                     )}
-                    {isFirst(item) && !item.response && opinionLine(item)}
+                    {isAskable(item) && opinionLine(item)}
                   </Box>
                 </Box>
               ))}
