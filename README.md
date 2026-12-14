@@ -4,7 +4,7 @@ A Claude Code mod that keeps a pane beside the chat listing what is waiting on y
 
 Long sessions bury the moments where Claude needs you. This pane keeps them in one place until you deal with them.
 
-With delegation turned on, a separate agent can answer routine items in your place; see [Delegated answers](#delegated-answers).
+With delegation turned on, a separate agent can answer routine items in your place; see [Delegated answers](#delegated-answers). On any open item you can also ask a persona for a second opinion; see [Second opinion](#second-opinion).
 
 The list keeps itself: the mod tells Claude about it in every project, gives Claude two tools to add and resolve items, and flags any answer that asks you for something without listing it. The status line shows how many items are open even when the pane is closed.
 
@@ -19,6 +19,7 @@ The list keeps itself: the mod tells Claude about it in every project, gives Cla
 - [File format](#file-format)
 - [Options](#options)
 - [Delegated answers](#delegated-answers)
+- [Second opinion](#second-opinion)
 - [Troubleshooting](#troubleshooting)
 - [What the mod touches](#what-the-mod-touches)
 - [Disclaimer](#disclaimer)
@@ -462,6 +463,53 @@ Claude is always told about a delegate's or a rule's answer, in fixed words with
 - Ollama, with the model pulled, for the default model (`ollama pull qwen4:35b-a3b-nvfp4`). A cloud model needs an account with its provider.
 - `cmux`, optional. It gives the progress pane.
 
+## Second opinion
+
+A **Second opinion** button on an open item asks your active persona which way it leans and why. The comment is for you to read. It never answers the item, and Claude is never told about it.
+
+It works with delegation off, on any kind of item, and on the mobile app. There is no key for it.
+
+### What you do and what you see
+
+1. Press **Second opinion** under an open item that has no answer. The button is on the first item with a given `id`, and not on an answered item.
+2. A dim line appears under the item: `Second opinion from <persona>: waiting…` while the request is queued, then `thinking…` while the model runs.
+3. When it is in, the line reads `Second opinion from <persona> (<age>): <leaning>. <reasons>`. The age is `today`, `2d` or `3w`, as for an item.
+4. The button now reads **Ask again**. Pressing it asks again, and the new comment replaces the old one.
+
+Nothing is sent to a model until you press the button. The persona is the one active in setup at the moment you press. If it is deleted before the run starts, the run uses `generalist`, then the first persona, and the comment names the persona that was used.
+
+If the run fails, times out or gives something unreadable, a toast says `Second opinion failed: <short reason>` and nothing is drawn under the item. If `opencode` is not found, the toast says `opencode was not found.` Too many waiting gives `Too many second opinions waiting.`
+
+### What it is not
+
+- It is never an answer. It is not a button or a tick, it does not choose an option, and it writes no `response`.
+- It is never written to the list file. Claude reads and writes that file, so the comment is kept in the mod's store.
+- Claude is never told about it: no prompt, no tool result. A request sends nothing to Claude.
+
+What the model writes is cleaned of terminal control characters and look-alike text tricks (zero-width and direction-changing characters) before it is stored or drawn. It is drawn as plain dim text, so a command between backticks in it is not drawn as a command.
+
+### How it runs
+
+It runs as a delegate does: `opencode run --standalone` in a run folder with the persona and the item, the persona's model, a config that denies every tool passed inline, and the delegation time limit from setup. The run files are checked again after the run, and a change voids the comment. A comment is at most 120 characters of leaning and 600 of reasons, both required.
+
+- One model runs at a time in a session. A comment waits behind delegate jobs, and when both are queued the delegate goes first.
+- A comment that is running is never cancelled. A delegate that arrives meanwhile waits for it, at most the time limit.
+- One request per item at a time: pressing again while it waits or runs does nothing. At most 5 requests wait. The queue is in the session's memory, so a session that ends or starts again drops the requests still waiting.
+- Two sessions on one project can each run a comment at once. Delegate runs take the project's lock; comments do not. The `waiting…` and `thinking…` lines show only in the session you pressed the button in.
+- A comment does not count against the delegate budget. A failed comment never counts as a failed run and never pauses delegation.
+
+### When the comment goes away
+
+The comment is shown only while the item is open, unanswered and as it was when you asked. It is dropped when the item is answered, closed, removed or reworded. A change to its title, detail, recommendation, kind, path, answer type or options counts as reworded, and so does a change to its recommended options. A request still waiting when that happens is dropped without a run, and one that finishes after it is thrown away.
+
+Up to 100 comments are kept per project; past that the oldest go. They live in the mod's store, not in the list file, and are dropped with the rest of a project's data after 30 days untouched. The store keeps each item's wording as a hash, not as text. As with the settings, Claude's ordinary file tools could edit the store file; the guard does not cover it.
+
+### Items kept for you
+
+You can ask about an item the mod keeps for you (credentials, irreversible actions, publishing, spending, anything outside the project). The button is yours to press, so it works. With a cloud persona, pressing it sends the item's text to that provider. With the default local model, it stays on your machine.
+
+Each request is logged. `/attention log` shows it as an `opinion` entry, with the outcome, and the leaning as its reasoning.
+
 ## Troubleshooting
 
 | What you see | Likely cause | What to do |
@@ -493,9 +541,10 @@ Claude is always told about a delegate's or a rule's answer, in fixed words with
 - It submits a prompt to Claude in two cases (three with *Ask Claude automatically* on): when you answer an item in the pane, and when you press **Ask Claude to list it**. With delegation on there are more: when a delegate or a standing rule answers an item, and when you press **Overturn**. Those prompts are fixed words too; see [Delegated answers](#delegated-answers). Each prompt is fixed text plus, for an answer, the item's `id` and one of the words `accepted`, `rejected` or `answered`. No title, detail, recommendation or option is ever included, and neither is what you typed in a field: Claude reads the answer from the file. So nothing written in the file or by Claude is passed back to Claude as if you had typed it.
 - It sets one status line entry and raises a toast when a new item appears. The toast shows the item's title.
 - It runs one command, `git rev-parse --git-common-dir`, in the project root, once per session, to find the main checkout. With delegation on it also runs `opencode`, `cmux`, `ollama list` (in setup) and a few file commands, as described under Delegated answers.
-- With delegation on it also writes delegate and rule answers onto items in the list; writes the run files and `progress.log` under `~/.claude/attention-panel/runs/`; writes a log export to a path you give; logs your own answers; removes run folders older than 7 days; and runs `opencode`, `tee`, `cmux` and `ollama list`. It keeps the mode, personas, standing rules and decision log in the mod's own store, not in the project.
-- At every session start, whatever the mode, it lists the keys of its own store and drops the log, verdicts and lock of any other project untouched for 30 days. Settings are kept.
-- It makes no network requests itself. With delegation on, a delegate's model may: see [Delegated answers](#delegated-answers).
+- With delegation on it also writes delegate and rule answers onto items in the list; writes the run files and `progress.log` under `~/.claude/attention-panel/runs/`; writes a log export to a path you give; logs your own answers; removes run folders older than 7 days; and runs `opencode`, `tee`, `cmux` and `ollama list`. It keeps the mode, personas, standing rules and decision log in the mod's own store, not in the project. Second opinions are kept there too, up to 100 a project.
+- When you press **Second opinion** it runs `opencode` (and `tee`, and `cmux` if you use it) as a delegate run does, with the persona's model, even with delegation off. It writes the run files and `progress.log` under `~/.claude/attention-panel/runs/`, stores the comment and a hash of the item's wording in the mod's store, and logs the request. It sends Claude nothing and writes nothing to the list file. The item's text goes to the persona's model, which is a cloud provider if the persona names one. See [Second opinion](#second-opinion).
+- At every session start, whatever the mode, it lists the keys of its own store and drops the log, verdicts, lock and second opinions of any other project untouched for 30 days. Settings are kept.
+- It makes no network requests itself. With delegation on, or when you ask for a second opinion, the persona's model may: see [Delegated answers](#delegated-answers) and [Second opinion](#second-opinion).
 - It keeps what you have begun and not sent (ticks, an open reply field) in the session's memory, not in the file.
 - It registers one command (`/attention`), one pane and two tools.
 
