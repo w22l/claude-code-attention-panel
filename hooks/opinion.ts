@@ -15,9 +15,11 @@ export type Parsed = { ok: true; leaning: string; reasons: string } | { ok: fals
 const key = (root: string) => `opinions:${root}`
 
 // Model output is untrusted: every control character (C0 including newline and tab, DEL, C1,
-// so ESC and BEL too) becomes a space, then runs of spaces collapse and the ends are trimmed.
-// eslint-disable-next-line no-control-regex
-const clean = (text: string): string => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/ {2,}/g, ' ').trim()
+// so ESC and BEL too), format character (bidi controls, zero-width, BOM, soft hyphen) and line or
+// paragraph separator becomes a space, then runs of spaces collapse and the ends are trimmed.
+const clean = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/ {2,}/g, ' ').trim()
+const MAX_PERSONA = 64
+const MAX_SEEN = 2000
 
 function field(value: unknown, name: string, max: number): { ok: true; text: string } | { ok: false; why: string } {
   const text = clean(value as string)
@@ -54,8 +56,9 @@ export function parseOpinion(output: string): Parsed {
 // A stored value is untrusted too: an entry that is not whole, or is out of bounds, is dropped.
 export async function loadOpinions($: EngineInterface, root: string): Promise<Record<string, Opinion>> {
   const raw: unknown = await $.store.get(key(root))
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {}
-  const kept: Record<string, Opinion> = {}
+  // No prototype: ids such as `constructor` or `__proto__` are ordinary keys.
+  const kept: Record<string, Opinion> = Object.create(null) as Record<string, Opinion>
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return kept
   for (const [id, entry] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
     const e = entry as Record<string, unknown>
@@ -64,14 +67,16 @@ export async function loadOpinions($: EngineInterface, root: string): Promise<Re
     const leaning = field(e.leaning, 'leaning', MAX_LEANING)
     const reasons = field(e.reasons, 'reasons', MAX_REASONS)
     if (!leaning.ok || !reasons.ok) continue
-    kept[id] = { fp: e.fp, seen: e.seen, persona: clean(e.persona), leaning: leaning.text, reasons: reasons.text, at: e.at }
+    const persona = clean(e.persona)
+    if (persona.length > MAX_PERSONA || e.seen.length > MAX_SEEN) continue
+    kept[id] = { fp: e.fp, seen: e.seen, persona, leaning: leaning.text, reasons: reasons.text, at: e.at }
   }
 
   return kept
 }
 
 // One change at a time, each reading the store fresh inside its turn. A failed turn rejects
-// to its own caller and does not stop the next.
+// to its own caller and does not stop the next. `edit` must be synchronous: a change after an `await` is lost.
 let opinionTurn: Promise<unknown> = Promise.resolve()
 
 const time = (at: string): number => {

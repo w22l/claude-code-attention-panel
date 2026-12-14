@@ -122,3 +122,40 @@ test('the stale-project sweep removes opinions: keys', async () => {
   await forgetStale(fake.engine, '/here', now)
   expect([...fake.store.data.keys()].sort()).toEqual(['log:/here', 'opinions:/here'])
 })
+
+test('spoofing, separator and invisible characters are removed, letters and emoji stay', async () => {
+  const bad = '\u202e\u2066\u061c\u2028\u2029\u200b\u200f\u2060\ufeff\u00ad'
+  const parsed = parseOpinion(JSON.stringify({ leaning: `caf\u00e9${bad}yes \u{1f600}`, reasons: `a${bad}b` }))
+  expect(parsed).toEqual({ ok: true, leaning: 'caf\u00e9 yes \u{1f600}', reasons: 'a b' })
+
+  const fake = fakeEngine()
+  await fake.store.set('opinions:/a', { x: { ...one(1), persona: `gen\u202e\u200b\ufeff\u2028eralist \u00e9\u{1f600}` } })
+  expect((await loadOpinions(fake.engine, '/a')).x?.persona).toBe('gen eralist \u00e9\u{1f600}')
+})
+
+test('ids like constructor, toString and __proto__ are ordinary ids', async () => {
+  const fake = fakeEngine()
+  await fake.store.set('opinions:/a', JSON.parse('{"__proto__": ' + JSON.stringify(one(1)) + '}'))
+  const loaded = await loadOpinions(fake.engine, '/a')
+  expect(Object.keys(loaded)).toEqual(['__proto__'])
+  expect(Object.getPrototypeOf(loaded)).toBe(null)
+  await editOpinions(fake.engine, '/a', all => {
+    all['constructor' as string] = one(2)
+    all['toString' as string] = one(3)
+  })
+  const kept = await loadOpinions(fake.engine, '/a')
+  expect(Object.keys(kept).sort()).toEqual(['__proto__', 'constructor', 'toString'])
+  expect(kept['constructor' as string]?.fp).toBe('fp2')
+  expect(kept['toString' as string]?.fp).toBe('fp3')
+  expect(Object.keys(await loadOpinions(fake.engine, '/b'))).toEqual([])
+})
+
+test('a stored persona over 64 or seen over 2000 characters drops the entry', async () => {
+  const fake = fakeEngine()
+  await fake.store.set('opinions:/a', {
+    ok: { ...one(1), persona: 'p'.repeat(64), seen: 's'.repeat(2000) },
+    persona: { ...one(2), persona: 'p'.repeat(65) },
+    seen: { ...one(3), seen: 's'.repeat(2001) },
+  })
+  expect(Object.keys(await loadOpinions(fake.engine, '/a'))).toEqual(['ok'])
+})
