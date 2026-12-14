@@ -87,7 +87,7 @@ const focused = atom({ plugin: 'attention-panel', key: 'focused' } as const, nul
 
 // The keys an item's controls are drawn under: `<prefix>:<id>`, and for an
 // option `pick:<id>:<n>`.
-const PREFIXES = ['yes', 'no', 'accept', 'reject', 'submit', 'reply', 'text', 'note', 'cancel', 'change']
+const PREFIXES = ['yes', 'no', 'accept', 'reject', 'submit', 'reply', 'text', 'note', 'cancel', 'change', 'opinion']
 
 // The item a control belongs to. An id may hold a colon (a list written by
 // hand), so a key is never split: each item's own keys are compared with it,
@@ -1077,6 +1077,19 @@ export const register: Register = (on, options) => {
     // None while that item's reply field is open: typing in it must not press a button.
     const keyed = (item: ActionItem, hotkey: string) => (held === item && !begun[item.id]?.isReplying ? { hotkey } : {})
 
+    // The comment a second opinion left on an item, read only for the item's own id
+    // (an id may be `constructor`). A request waiting or running shows as such.
+    const opinionOf = (item: ActionItem) => (Object.hasOwn(dv.opinions ?? {}, item.id) ? dv.opinions?.[item.id] : undefined)
+    // Plain dim text, never through `line`: the model's words are not a command.
+    const opinionLine = (item: ActionItem) => {
+      const one = opinionOf(item)
+      if (one === undefined) return null
+      if (one.state !== 'done') return <Text dimColor>{`Second opinion from ${one.persona}: ${one.state === 'waiting' ? 'waiting' : 'thinking'}…`}</Text>
+      const age = ageOf(one.at, now)
+
+      return <Text dimColor>{`Second opinion from ${one.persona}${age === undefined ? '' : ` (${age})`}: ${one.text ?? ''}`}</Text>
+    }
+
     // The buttons an unanswered item gets. An item that carries a
     // recommendation keeps the keys it had before there were other answers.
     const controls = (item: ActionItem) => {
@@ -1356,13 +1369,14 @@ export const register: Register = (on, options) => {
                       <Box flexDirection="row">
                         <Button
                           key={`opinion:${item.id}`}
-                          label="Second opinion"
+                          label={opinionOf(item)?.state === 'done' ? 'Ask again' : 'Second opinion'}
                           onPress={() => {
                             void askOpinion($, file, isTelling, item.id)
                           }}
                         />
                       </Box>
                     )}
+                    {isFirst(item) && !item.response && opinionLine(item)}
                   </Box>
                 </Box>
               ))}
