@@ -573,3 +573,37 @@ test('a waiting request whose item was answered is dropped and frees its slot', 
   expect(spawns.map(itemOf)).toEqual(['r', 'w2'])
   await ui.unmount()
 })
+
+test('G1: a mirror that resumes late does not put back a view a later mirror replaced', async ($, on) => {
+  const { world, spawns } = opinions($, on, { initial: list(DB), isAuto: true })
+  // Armed, the next read of the delegation view waits until the test lets it go.
+  let isArmed = false
+  let release: (() => void) | undefined
+  on('state.get', async (_, e, next) => {
+    const at = e as { plugin?: string; key?: string }
+    if (isArmed && at.plugin === 'attention-panel' && at.key === 'delegation') {
+      isArmed = false
+      await new Promise<void>(resolve => {
+        release = resolve
+      })
+    }
+
+    return next(e)
+  })
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+  await world.clock.advance(100)
+  // The press's own mirror (it shows `waiting…`) is held; the run starts, ends and shows its comment meanwhile.
+  isArmed = true
+  await ui.press({ key: 'opinion:pick-db' })
+  await world.clock.advance(1000)
+  expect(release).toBeDefined()
+  expect(spawns.length).toBe(1)
+  expect((await view($)).opinions?.['pick-db']?.state).toBe('done')
+
+  release?.()
+  await world.clock.advance(100)
+  // The held mirror wrote the view as it is now, not the `waiting…` it began with.
+  expect((await view($)).opinions?.['pick-db']).toMatchObject({ state: 'done', text: 'Postgres. It is the team standard.' })
+  await ui.unmount()
+})

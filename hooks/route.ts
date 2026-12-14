@@ -224,9 +224,11 @@ function opinionsShown(): { opinions?: Record<string, OpinionView> } {
   return shown.size > 0 ? { opinions: Object.fromEntries(shown) } : {}
 }
 
-async function mirror($: EngineInterface): Promise<void> {
+// The view as the module's state stands at this moment.
+function viewNow(): DelegationView {
   const escalated = Object.entries(escalations).filter(([id]) => reasons[id] === ESCALATED)
-  const next: DelegationView = {
+
+  return {
     mode: shown.mode,
     persona: shown.persona,
     count,
@@ -238,9 +240,15 @@ async function mirror($: EngineInterface): Promise<void> {
     ...(running ? { running } : {}),
     ...opinionsShown(),
   }
-  if (JSON.stringify(await read($, delegation)) !== JSON.stringify(next)) await update($, delegation, () => next)
-  if (told !== next.mode) {
-    told = next.mode
+}
+
+// Mirrors run at the same time (a press, a run, the pump, a pass). The view written is
+// built inside the write, never before a wait: a mirror that resumes late writes the state
+// as it is then, not as it was when it began, so it cannot put back what a later one cleared.
+async function mirror($: EngineInterface): Promise<void> {
+  if (JSON.stringify(await read($, delegation)) !== JSON.stringify(viewNow())) await update($, delegation, () => viewNow())
+  if (told !== shown.mode) {
+    told = shown.mode
     await onModeChange?.().catch(() => undefined)
   }
 }
