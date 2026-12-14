@@ -4,6 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { ActionItem, AnswerSpec, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, formatOf, isEntry, readAnswer, text } from './format'
 import { markOverturned } from './log'
+import { hash } from './opinion'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
 import { type By, type RouterDeps, changeDelegation, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
 import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
@@ -816,7 +817,7 @@ async function resolveItem($: EngineInterface, file: string, input: Record<strin
 // A press on Second opinion: queued for the session's runner, never waited for here.
 // Only a toast comes back (too many waiting); nothing is written to the list.
 async function askOpinion($: EngineInterface, file: string, isTelling: boolean, id: string): Promise<void> {
-  const toast = await requestOpinion($, routerDeps($, file, isTelling), id).catch(() => undefined)
+  const toast = await requestOpinion($, routerDeps($, file, isTelling), id).catch(() => 'Second opinion failed: could not start it.')
   if (toast === undefined) return
   try {
     await $.ui.toast(toast)
@@ -1079,7 +1080,12 @@ export const register: Register = (on, options) => {
 
     // The comment a second opinion left on an item, read only for the item's own id
     // (an id may be `constructor`). A request waiting or running shows as such.
-    const opinionOf = (item: ActionItem) => (Object.hasOwn(dv.opinions ?? {}, item.id) ? dv.opinions?.[item.id] : undefined)
+    // A finished comment whose item has been reworded since is treated as absent until the next pass drops it.
+    const opinionOf = (item: ActionItem) => {
+      const one = Object.hasOwn(dv.opinions ?? {}, item.id) ? dv.opinions?.[item.id] : undefined
+
+      return one?.state === 'done' && one.seen !== undefined && one.seen !== hash(shownOf(item)) ? undefined : one
+    }
     // Plain dim text, never through `line`: the model's words are not a command.
     const opinionLine = (item: ActionItem) => {
       const one = opinionOf(item)

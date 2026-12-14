@@ -101,7 +101,7 @@ export type LogEntry = {
 }
 // A persona's stored second opinion on an item: valid while `fp` (fingerprint) and `seen` (what the pane shows) still match.
 export type Opinion = { fp: string; seen: string; persona: string; leaning: string; reasons: string; at: string }
-export type OpinionView = { state: 'waiting' | 'thinking' | 'done'; persona: string; text?: string; at?: string }
+export type OpinionView = { state: 'waiting' | 'thinking' | 'done'; persona: string; text?: string; at?: string; fp?: string; seen?: string }
 export type DelegationView = {
   mode: Mode
   persona: string

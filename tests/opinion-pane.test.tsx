@@ -199,3 +199,65 @@ test('no hotkey is set on the button', async ($, on) => {
   expect((await ui.find({ key: 'opinion:s' }))?.props.hotkey).toBeUndefined()
   await ui.unmount()
 })
+
+// Final fix wave.
+test('C1: a done comment under an item reworded since is not drawn, and the button reads Second opinion', async ($, on) => {
+  const { world } = opinions(on, list(DB))
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'opinion:pick-db' })
+  await world.clock.advance(1000)
+  expect((await commentOf(ui)).length).toBe(1)
+
+  // Reworded in the file; the pane draws it before the next routing pass prunes the comment.
+  // A routing pass waits at its settings read, so the comment's view is the one the pass left.
+  let release = () => {}
+  world.settingsHold = new Promise<void>(resolve => {
+    release = resolve
+  })
+  world.text = list({ ...DB, title: 'Which store for the session cache?' })
+  for (let i = 0; i < 60 && (await ui.find({ type: 'Text', text: /session cache/ })) === undefined; i++) await world.clock.advance(100)
+  expect((await ui.find({ type: 'Text', text: /session cache/ }))?.text).toBeDefined()
+  expect(await commentOf(ui)).toEqual([])
+  expect(await labelOf(ui, 'pick-db')).toBe('Second opinion')
+  release()
+  await ui.unmount()
+})
+
+test('C2: a request that throws shows a toast', async ($, on) => {
+  const { world } = opinions(on, list(SIGN))
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+  let isFailing = true
+  world.store = new Proxy(world.store, {
+    get(target, key) {
+      if (isFailing && typeof key === 'string' && key.startsWith('settings:')) throw new Error('store unavailable')
+
+      return target[key as string]
+    },
+  })
+  await ui.press({ key: 'opinion:s' })
+  await world.clock.advance(100)
+  isFailing = false
+
+  expect(world.toasts).toContain('Second opinion failed: could not start it.')
+  await ui.unmount()
+})
+
+test('C3: stored comments reach the pane when the list could not be read at session start', async ($, on) => {
+  const world = session(on, undefined, NOW)
+  world.store['settings:/proj'] = { mode: 'partial', timeLimitSec: 30 }
+  world.store['opinions:/proj'] = { a: { fp: 'x', seen: 'y', persona: 'generalist', leaning: 'Yes', reasons: 'Why.', at: new Date(NOW - 60_000).toISOString() } }
+  world.readFailure = 'EIO'
+  let latest: { opinions?: Record<string, unknown> } | undefined
+  on('state.set', (_, e, next) => {
+    const write = e as { plugin?: string; key?: string; value?: { value?: unknown } }
+    if (write.plugin === 'attention-panel' && write.key === 'delegation') latest = write.value?.value as typeof latest
+
+    return next(e)
+  })
+  await $.session.start(START)
+  await world.clock.advance(5000)
+
+  expect(latest?.opinions?.a).toMatchObject({ state: 'done', text: 'Yes. Why.' })
+})

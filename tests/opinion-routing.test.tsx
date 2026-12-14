@@ -467,7 +467,7 @@ test('a stored comment reaches the pane after a restart', async ($, on) => {
   await $.session.start(START)
   await world.clock.advance(5000)
 
-  expect((await view($)).opinions?.a).toEqual({ state: 'done', persona: 'generalist', text: 'Option a. It is simpler.', at: new Date(NOW - 60_000).toISOString() })
+  expect((await view($)).opinions?.a).toEqual({ state: 'done', persona: 'generalist', text: 'Option a. It is simpler.', at: new Date(NOW - 60_000).toISOString(), fp: expect.any(String), seen: expect.any(String) })
   expect((await view($)).opinions?.b).toBeUndefined()
 })
 

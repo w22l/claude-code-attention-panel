@@ -218,7 +218,7 @@ async function release($: EngineInterface, root: string, job: Job): Promise<void
 // shows `waiting…` in place of the old comment, which comes back if the new run fails.
 function opinionsShown(): { opinions?: Record<string, OpinionView> } {
   const shown = new Map<string, OpinionView>()
-  for (const [id, one] of storedOpinions) shown.set(id, { state: 'done', persona: one.persona, text: `${one.leaning}. ${one.reasons}`, at: one.at })
+  for (const [id, one] of storedOpinions) shown.set(id, { state: 'done', persona: one.persona, text: `${one.leaning}. ${one.reasons}`, at: one.at, fp: one.fp, seen: one.seen })
   for (const [id, live] of opinionViews) shown.set(id, live)
 
   return shown.size > 0 ? { opinions: Object.fromEntries(shown) } : {}
@@ -348,11 +348,16 @@ async function ruleNow($: EngineInterface, root: string, item: ActionItem, judge
 }
 
 async function route($: EngineInterface, deps: RouterDeps): Promise<void> {
-  if (!isReady) await init($, deps)
-  if (!isReady) return
   const root = await deps.root()
-  // Before any early return: comments are kept up to date with delegation off too.
+  // Before any early return: comments are kept up to date with delegation off too,
+  // and reach the pane even while the list could not be read at the start.
   await refreshOpinions($, deps, root).catch(() => undefined)
+  if (!isReady) await init($, deps)
+  if (!isReady) {
+    await mirror($).catch(() => undefined)
+
+    return
+  }
   const settings = await loadSettings($, root)
   shown = settings
   if (settings.mode === 'off') {
