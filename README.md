@@ -502,7 +502,7 @@ It runs as a delegate does: `opencode run --standalone` in a run folder with the
 
 The comment is shown only while the item is open, unanswered and as it was when you asked. It is dropped when the item is answered, closed, removed or reworded. A change to its title, detail, recommendation, kind, path, answer type or options counts as reworded, and so does a change to its recommended options. A request still waiting when that happens is dropped without a run, and one that finishes after it is thrown away.
 
-Up to 100 comments are kept per project; past that the oldest go. They live in the mod's store, not in the list file, and are dropped with the rest of a project's data after 30 days untouched. The comment record keeps the item's wording as a hash, not as text. The decision log keeps the item's title as text (clipped to 200 characters), and the run folder keeps the item's title, detail and options in `item.json` for up to 7 days. As with the settings, Claude's ordinary file tools could edit the store file; the guard does not cover it.
+Up to 100 comments are kept per project; past that the oldest go. They live in the mod's store, not in the list file, and are dropped with the rest of a project's data after 30 days untouched. The comment record keeps the item's wording as a hash, not as text. The decision log keeps the item's title as text (clipped to 200 characters), and the run folder keeps the item's title, detail, recommendation and options in `item.json` for up to 7 days. As with the settings, Claude's ordinary file tools could edit the store file; the guard does not cover it.
 
 ### Items kept for you
 
