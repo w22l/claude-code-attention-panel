@@ -679,3 +679,43 @@ test('Gemini G5: a pass that prunes while a comment is written still takes the p
   expect(Object.keys((await view($)).opinions ?? {})).toEqual(['b'])
   await ui.unmount()
 })
+
+test('Gemini G3: a second start drops the comments it held, until a read of the store brings them back', async ($, on) => {
+  const { world } = opinions($, on, { initial: list(asked('a')) })
+  world.store[`opinions:${ROOT}`] = { a: storedFor(asked('a')) }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect((await view($)).opinions?.a?.state).toBe('done')
+
+  // From now on the store cannot be read for comments: what the pane shows can only be what the module held.
+  world.storeHold = key => (key === `opinions:${ROOT}` ? Promise.reject(new Error('store down')) : undefined)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect((await view($)).opinions).toBeUndefined()
+
+  world.storeHold = undefined
+  await world.clock.advance(5000)
+  expect((await view($)).opinions?.a?.state).toBe('done')
+})
+
+test('Gemini G3: an opinion that ends after a second start stores nothing, shows nothing and logs why', async ($, on) => {
+  const { world, finish } = opinions($, on, { initial: list(asked('a')) })
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'opinion:a' })
+  await world.clock.advance(100)
+  expect((await view($)).opinions?.a?.state).toBe('thinking')
+
+  await $.session.start(START)
+  await world.clock.advance(100)
+  expect((await view($)).opinions?.a).toBeUndefined()
+  await finish(0)
+  await world.clock.advance(5000)
+
+  expect(opinionsOf(world).a).toBeUndefined()
+  expect((await view($)).opinions?.a).toBeUndefined()
+  expect(logOf(world).filter(entry => entry.route === 'opinion').map(entry => [entry.outcome, entry.why])).toEqual([['stopped', 'session restarted']])
+  expect(world.toasts.filter(text => text.includes('opinion'))).toEqual([])
+  expect(world.prompts).toEqual([])
+  await ui.unmount()
+})

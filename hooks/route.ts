@@ -127,6 +127,10 @@ let storedOpinions = new Map<string, Opinion>()
 let opinionWrites = 0
 // Starts the pump over the session's engine, which lives as long as the session.
 let kickPump: (() => void) | undefined
+// Counts the session's starts. An opinion run, and a pass's read of the comments, that began
+// under an older start ends without storing or showing anything.
+let generation = 0
+const RESTARTED = 'session restarted'
 
 // The mode as the pane shows it.
 export const shownMode = (): Settings['mode'] => shown.mode
@@ -645,19 +649,28 @@ async function toastOpinionFailure($: EngineInterface, why: string, isOpencodeMi
 // One opinion request, from the queue to its end. Never rejects: whatever throws is a
 // failed opinion (a toast and a log entry), and the delegate's counters are never touched.
 // The view of the id leaves `waiting`/`thinking` whatever happened.
+// A run that outlives its session's start (the session started again meanwhile) touches
+// nothing of the new one: no toast, no view, no comment; only the log says so.
 async function pumpOpinion($: EngineInterface, deps: RouterDeps, request: OpinionJob): Promise<void> {
+  const started = generation
   opinionInFlight = request.id
   try {
-    await runOpinionJob($, deps, request)
+    await runOpinionJob($, deps, request, started)
   } catch (error) {
-    const why = error instanceof Error ? error.message : String(error)
-    await toastOpinionFailure($, why)
+    const isStale = started !== generation
+    const why = isStale ? RESTARTED : error instanceof Error ? error.message : String(error)
+    if (!isStale) await toastOpinionFailure($, why)
     const root = await deps.root().catch(() => undefined)
-    if (root !== undefined) await note($, root, { id: request.id, title: request.item.title, route: 'opinion', persona: request.persona, outcome: 'failed', why })
+    if (root !== undefined) {
+      await note($, root, { id: request.id, title: request.item.title, route: 'opinion', persona: request.persona, outcome: isStale ? 'stopped' : 'failed', why })
+    }
   } finally {
-    opinionInFlight = undefined
-    opinionViews.delete(request.id)
-    await mirror($).catch(() => undefined)
+    // The new start cleared the views and the request in flight; a request of its own may hold the id now.
+    if (started === generation) {
+      opinionInFlight = undefined
+      opinionViews.delete(request.id)
+      await mirror($).catch(() => undefined)
+    }
   }
 }
 
@@ -668,7 +681,7 @@ async function isStillAsked(deps: RouterDeps, request: OpinionJob): Promise<bool
   return now !== undefined && !now.response && fingerprint(now) === request.fp && deps.shownOf(now) === request.seen
 }
 
-async function runOpinionJob($: EngineInterface, deps: RouterDeps, request: OpinionJob): Promise<void> {
+async function runOpinionJob($: EngineInterface, deps: RouterDeps, request: OpinionJob, started: number): Promise<void> {
   // Answered, closed, gone or reworded while it waited: dropped, with no run and no log.
   if (!(await isStillAsked(deps, request))) return
   const root = await deps.root()
@@ -677,6 +690,8 @@ async function runOpinionJob($: EngineInterface, deps: RouterDeps, request: Opin
   // The persona fixed at the press; if it is gone, the generalist, then the first.
   const persona = personas.find(p => p.name === request.persona) ?? personas.find(p => p.name === 'generalist') ?? personas[0]
   const base = { id: request.id, title: request.item.title, route: 'opinion' as const }
+  const stopped = () => note($, root, { ...base, persona: persona?.name ?? request.persona, outcome: 'stopped', why: RESTARTED })
+  if (started !== generation) return void (await stopped())
   if (!persona) {
     await toastOpinionFailure($, 'no persona')
     await note($, root, { ...base, persona: request.persona, outcome: 'failed', why: 'no persona' })
@@ -687,6 +702,11 @@ async function runOpinionJob($: EngineInterface, deps: RouterDeps, request: Opin
   await mirror($)
   const result = await runOpinion($, { item: request.item, persona, timeLimitSec: settings.timeLimitSec })
   const entry = { ...base, persona: persona.name, model: persona.model, durationMs: result.durationMs }
+  if (started !== generation) {
+    await note($, root, { ...entry, outcome: 'stopped', why: RESTARTED })
+
+    return
+  }
   if (result.outcome !== 'answered') {
     await toastOpinionFailure($, result.why, result.isOpencodeMissing === true)
     await note($, root, { ...entry, outcome: result.outcome, why: result.why })
@@ -704,9 +724,19 @@ async function runOpinionJob($: EngineInterface, deps: RouterDeps, request: Opin
   // Hashes, not text: a long item costs the store no more than a short one. A new comment replaces the old.
   const stored: Opinion = { fp: hash(request.fp), seen: hash(request.seen), persona: persona.name, leaning: result.leaning, reasons: result.reasons, at }
   // Residual: the item may change between the check above and this write; the next pass drops it then.
+  // Checked inside the turn too: a start since then gets nothing written.
+  let isWritten = false
   await editOpinions($, root, all => {
+    if (started !== generation) return
     all[request.id] = stored
+    isWritten = true
   })
+  // Written, the comment is the store's: a start since then reads it from there.
+  if (!isWritten || started !== generation) {
+    await note($, root, { ...entry, outcome: 'stopped', why: RESTARTED, reasoning })
+
+    return
+  }
   opinionWrites += 1
   storedOpinions.set(request.id, stored)
   await note($, root, { ...entry, outcome: 'answered', reasoning })
@@ -720,6 +750,7 @@ const isSameOpinion = (a: Opinion | undefined, b: Opinion): boolean =>
 // drops those whose item is gone, done, answered or reworded (by `fp` and `seen`), and
 // the waiting requests whose item changed. A list that is missing or broken prunes nothing.
 async function refreshOpinions($: EngineInterface, deps: RouterDeps, root: string): Promise<void> {
+  const started = generation
   const writes = opinionWrites
   let stored = await loadOpinions($, root)
   // The entries this pass deleted from the store, as they were.
@@ -727,6 +758,8 @@ async function refreshOpinions($: EngineInterface, deps: RouterDeps, root: strin
   if (await deps.isListRead()) {
     // A press, and a comment, names the first open item with an id.
     const items = await deps.items()
+    // A pass that began before a start reads for a session that is gone.
+    if (started !== generation) return
     const openNow = (id: string): ActionItem | undefined => {
       const item = firstOpenOf(items, id)
 
@@ -760,6 +793,7 @@ async function refreshOpinions($: EngineInterface, deps: RouterDeps, root: strin
   }
   // A comment written while this read was under way is newer than what was read: the next pass
   // takes it. What this pass pruned leaves the pane all the same.
+  if (started !== generation) return
   if (writes === opinionWrites) storedOpinions = new Map(Object.entries(stored))
   else for (const [id, one] of pruned) if (isSameOpinion(storedOpinions.get(id), one)) storedOpinions.delete(id)
 }
@@ -798,9 +832,14 @@ export function startRouting($: EngineInterface, deps: RouterDeps): void {
   queue.length = 0
   reasons = {}
   escalations = {}
-  // Opinion requests that waited are dropped; one running ends and shows as usual.
-  for (const request of opinionQueue) opinionViews.delete(request.id)
+  // Opinion requests that waited are dropped, and so are the views and the comments held:
+  // the next pass reads the comments from the store again. One running finishes, but
+  // stores and shows nothing (it only logs that it stopped).
+  generation += 1
   opinionQueue.length = 0
+  opinionViews.clear()
+  opinionInFlight = undefined
+  storedOpinions = new Map()
   kickPump = () => void pump($, deps)
   chain = chain.then(async () => {
     await sweepRuns($)
