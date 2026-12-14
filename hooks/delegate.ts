@@ -2,6 +2,7 @@ import type { EngineInterface, ProcessSpawnChunk, ProcessSpawnResult } from 'cla
 
 import type { ActionItem, Persona, Reply } from '../types'
 import { formatOf, isEntry } from './format'
+import { OPINION_INSTRUCTION, parseOpinion } from './opinion'
 
 // The fixed words the delegate is given. Nothing of the item's goes here: the
 // item and the persona reach it only as files.
@@ -260,6 +261,8 @@ export async function runAgent($: EngineInterface, input: Input & { instruction:
     const { item, persona, timeLimitSec, instruction } = input
     // A model with a leading dash would reach opencode as a flag.
     if (typeof persona.model !== 'string' || persona.model.startsWith('-')) return await failed('bad model')
+    // So would an instruction: opencode would read it as a flag.
+    if (typeof instruction !== 'string' || instruction.startsWith('-')) return await failed('bad instruction')
     const home = await $.env.get('HOME')
     if (typeof home !== 'string' || !home.startsWith('/')) return await failed('HOME is not set to an absolute path')
     const name = String(item.id).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'item'
@@ -312,6 +315,29 @@ export async function runDelegate($: EngineInterface, input: Input): Promise<Run
     return { outcome: checked.outcome, why: checked.why, durationMs, ...(checked.reasoning !== undefined ? { reasoning: checked.reasoning } : {}) }
   } catch (error) {
     return { outcome: 'failed', why: `the delegate could not be run: ${String(error instanceof Error ? error.message : error)}`, durationMs: run.durationMs }
+  }
+}
+
+export type OpinionRun =
+  | { outcome: 'answered'; leaning: string; reasons: string; durationMs: number }
+  | { outcome: 'invalid' | 'timeout' | 'failed'; why: string; durationMs: number; isOpencodeMissing?: boolean }
+
+// Asks the persona for its leaning on one item, with the same run as a delegate's.
+// Never rejects. The leaning and reasons come back cleaned of control characters.
+export async function runOpinion($: EngineInterface, input: Input): Promise<OpinionRun> {
+  const run = await runAgent($, { ...input, instruction: OPINION_INSTRUCTION })
+  if (run.kind !== 'done') {
+    const { kind, ...rest } = run
+
+    return { outcome: kind, ...rest }
+  }
+  try {
+    const parsed = parseOpinion(run.output)
+    if (parsed.ok) return { outcome: 'answered', leaning: parsed.leaning, reasons: parsed.reasons, durationMs: run.durationMs }
+
+    return { outcome: 'invalid', why: parsed.why, durationMs: run.durationMs }
+  } catch (error) {
+    return { outcome: 'failed', why: `the opinion could not be read: ${String(error instanceof Error ? error.message : error)}`, durationMs: run.durationMs }
   }
 }
 

@@ -1,11 +1,12 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { ActionItem, DelegationView, LogEntry, Persona, Reply, Settings, StandingRule, Verdict } from '../types'
-import { runDelegate, sweepRuns } from './delegate'
+import type { ActionItem, DelegationView, LogEntry, OpinionView, Persona, Reply, Settings, StandingRule, Verdict } from '../types'
+import { runDelegate, runOpinion, sweepRuns } from './delegate'
 import { formatOf } from './format'
 import { fingerprint, judge } from './gate'
 import { appendLog, forgetStale } from './log'
+import { editOpinions } from './opinion'
 import { claimLock, DEFAULTS, editSettings, loadPersonas, LOCK_STALE_MS, loadSettings } from './personas'
 
 // What the pane shows of delegation in this session.
@@ -108,6 +109,21 @@ let shown: Settings = DEFAULTS
 let told: Settings['mode'] = DEFAULTS.mode
 let onModeChange: (() => Promise<void>) | undefined
 
+// Second opinions: the owner's requests wait in a queue of their own, run by the same
+// pump as the delegate's jobs, and only when no delegate job waits. They never touch
+// the budget, the failures, the pause or the verdicts.
+type OpinionJob = { id: string; item: ActionItem; seen: string; fp: string; persona: string }
+const MAX_WAITING_OPINIONS = 5
+const TOAST_CLIP = 80
+const TOO_MANY_OPINIONS = 'Too many second opinions waiting.'
+const opinionQueue: OpinionJob[] = []
+// The id of the request taken off the queue and not yet ended.
+let opinionInFlight: string | undefined
+// What the pane shows of each item's second opinion in this session, by id (a Map: any id is a key).
+const opinionViews = new Map<string, OpinionView>()
+// Starts the pump over the session's engine, which lives as long as the session.
+let kickPump: (() => void) | undefined
+
 // The mode as the pane shows it.
 export const shownMode = (): Settings['mode'] => shown.mode
 
@@ -206,6 +222,7 @@ async function mirror($: EngineInterface): Promise<void> {
     ...(pausedBy ? { pausedBy } : {}),
     ...(isElsewhere ? { isElsewhere } : {}),
     ...(running ? { running } : {}),
+    ...(opinionViews.size > 0 ? { opinions: Object.fromEntries(opinionViews) } : {}),
   }
   if (JSON.stringify(await read($, delegation)) !== JSON.stringify(next)) await update($, delegation, () => next)
   if (told !== next.mode) {
@@ -546,12 +563,20 @@ async function runJob($: EngineInterface, deps: RouterDeps, job: Job): Promise<v
   })
 }
 
-// One delegate at a time: the flag is set before the first wait, so a second call returns at once.
+// One opencode at a time: the flag is set before the first wait, so a second call returns at once.
+// A delegate job goes first; an opinion request runs only when no delegate job waits.
 async function pump($: EngineInterface, deps: RouterDeps): Promise<void> {
   if (isPumping) return
   isPumping = true
   try {
-    for (let job = queue.shift(); job !== undefined; job = queue.shift()) {
+    for (;;) {
+      const job = queue.shift()
+      if (job === undefined) {
+        const request = opinionQueue.shift()
+        if (request === undefined) break
+        await pumpOpinion($, deps, request)
+        continue
+      }
       inFlight = job.id
       try {
         await runJob($, deps, job)
@@ -576,6 +601,105 @@ async function pump($: EngineInterface, deps: RouterDeps): Promise<void> {
   }
 }
 
+// Model and error text is untrusted: control and format characters become spaces before a toast.
+const plain = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/ {2,}/g, ' ').trim()
+
+async function toastOpinionFailure($: EngineInterface, why: string, isOpencodeMissing = false): Promise<void> {
+  const text = isOpencodeMissing ? 'opencode was not found.' : `Second opinion failed: ${plain(why).slice(0, TOAST_CLIP)}`
+  try {
+    await $.ui.toast(text)
+  } catch {
+    // A toast that cannot be shown changes nothing.
+  }
+}
+
+// One opinion request, from the queue to its end. Never rejects: whatever throws is a
+// failed opinion (a toast and a log entry), and the delegate's counters are never touched.
+// The view of the id leaves `waiting`/`thinking` whatever happened.
+async function pumpOpinion($: EngineInterface, deps: RouterDeps, request: OpinionJob): Promise<void> {
+  opinionInFlight = request.id
+  try {
+    await runOpinionJob($, deps, request)
+  } catch (error) {
+    const why = error instanceof Error ? error.message : String(error)
+    await toastOpinionFailure($, why)
+    const root = await deps.root().catch(() => undefined)
+    if (root !== undefined) await note($, root, { id: request.id, title: request.item.title, route: 'opinion', persona: request.persona, outcome: 'failed', why })
+  } finally {
+    opinionInFlight = undefined
+    if (opinionViews.get(request.id)?.state !== 'done') opinionViews.delete(request.id)
+    await mirror($).catch(() => undefined)
+  }
+}
+
+// Whether the item is still the one the owner asked about: open, unanswered, and read as it was.
+async function isStillAsked(deps: RouterDeps, request: OpinionJob): Promise<boolean> {
+  const now = (await deps.items()).find(item => item.id === request.id)
+
+  return now !== undefined && !now.done && !now.response && fingerprint(now) === request.fp && deps.shownOf(now) === request.seen
+}
+
+async function runOpinionJob($: EngineInterface, deps: RouterDeps, request: OpinionJob): Promise<void> {
+  // Answered, closed, gone or reworded while it waited: dropped, with no run and no log.
+  if (!(await isStillAsked(deps, request))) return
+  const root = await deps.root()
+  const settings = await loadSettings($, root)
+  const personas = await loadPersonas($)
+  // The persona fixed at the press; if it is gone, the generalist, then the first.
+  const persona = personas.find(p => p.name === request.persona) ?? personas.find(p => p.name === 'generalist') ?? personas[0]
+  const base = { id: request.id, title: request.item.title, route: 'opinion' as const }
+  if (!persona) {
+    await toastOpinionFailure($, 'no persona')
+    await note($, root, { ...base, persona: request.persona, outcome: 'failed', why: 'no persona' })
+
+    return
+  }
+  opinionViews.set(request.id, { state: 'thinking', persona: persona.name })
+  await mirror($)
+  const result = await runOpinion($, { item: request.item, persona, timeLimitSec: settings.timeLimitSec })
+  const entry = { ...base, persona: persona.name, model: persona.model, durationMs: result.durationMs }
+  if (result.outcome !== 'answered') {
+    await toastOpinionFailure($, result.why, result.isOpencodeMissing === true)
+    await note($, root, { ...entry, outcome: result.outcome, why: result.why })
+
+    return
+  }
+  const reasoning = clip(result.leaning) ?? ''
+  // Answered or reworded while it ran: nothing is stored or shown.
+  if (!(await isStillAsked(deps, request))) {
+    await note($, root, { ...entry, outcome: 'invalid', why: 'question changed', reasoning })
+
+    return
+  }
+  const at = new Date(await $.clock.now()).toISOString()
+  const { leaning, reasons } = result
+  await editOpinions($, root, all => {
+    all[request.id] = { fp: request.fp, seen: request.seen, persona: persona.name, leaning, reasons, at }
+  })
+  opinionViews.set(request.id, { state: 'done', persona: persona.name, text: `${leaning}. ${reasons}`, at })
+  await note($, root, { ...entry, outcome: 'answered', reasoning })
+}
+
+// The owner asks for a second opinion on an item. Returns a toast to show, or undefined.
+// Nothing is written to the list, no answer is given and nothing is sent to Claude:
+// the request waits in the session's queue and its comment goes to the mod's store.
+export async function requestOpinion($: EngineInterface, deps: RouterDeps, id: string): Promise<string | undefined> {
+  if (kickPump === undefined) return undefined
+  // A press names the first item with the id.
+  const item = (await deps.items()).find(one => one.id === id)
+  if (!item || item.done || item.response) return undefined
+  const { persona } = await loadSettings($, await deps.root())
+  // From here to the push nothing waits, so two quick presses cannot both pass.
+  if (opinionInFlight === id || opinionQueue.some(request => request.id === id)) return undefined
+  if (opinionQueue.length >= MAX_WAITING_OPINIONS) return TOO_MANY_OPINIONS
+  opinionQueue.push({ id, item, seen: deps.shownOf(item), fp: fingerprint(item), persona })
+  opinionViews.set(id, { state: 'waiting', persona })
+  kickPump()
+  await mirror($).catch(() => undefined)
+
+  return undefined
+}
+
 // Passes run one after another; a kick while one waits to start adds nothing.
 // Called once, from session.start: every pass and every run uses that engine,
 // which lives as long as the session, not the engine of the hook that kicked it.
@@ -590,6 +714,10 @@ export function startRouting($: EngineInterface, deps: RouterDeps): void {
   queue.length = 0
   reasons = {}
   escalations = {}
+  // Opinion requests that waited are dropped; one running ends and shows as usual.
+  for (const request of opinionQueue) opinionViews.delete(request.id)
+  opinionQueue.length = 0
+  kickPump = () => void pump($, deps)
   chain = chain.then(async () => {
     await sweepRuns($)
     // Best effort: a store that fails here must not keep routing from starting.
@@ -614,3 +742,4 @@ export function kickRouting(): void {
   isPassQueued = true
   beat()
 }
+

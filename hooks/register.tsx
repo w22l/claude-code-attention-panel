@@ -5,7 +5,7 @@ import type { ActionItem, AnswerSpec, AnswerType, Board, DelegationView, Draft, 
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, formatOf, isEntry, readAnswer, text } from './format'
 import { markOverturned } from './log'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
-import { type By, type RouterDeps, changeDelegation, kickRouting, note, resume, shownMode, startRouting } from './route'
+import { type By, type RouterDeps, changeDelegation, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
 import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
 
 const PANE = 'attention'
@@ -813,6 +813,18 @@ async function resolveItem($: EngineInterface, file: string, input: Record<strin
   return { result: `Marked "${id}" done.` }
 }
 
+// A press on Second opinion: queued for the session's runner, never waited for here.
+// Only a toast comes back (too many waiting); nothing is written to the list.
+async function askOpinion($: EngineInterface, file: string, isTelling: boolean, id: string): Promise<void> {
+  const toast = await requestOpinion($, routerDeps($, file, isTelling), id).catch(() => undefined)
+  if (toast === undefined) return
+  try {
+    await $.ui.toast(toast)
+  } catch {
+    // A toast that cannot be shown changes nothing.
+  }
+}
+
 export const register: Register = (on, options) => {
   const file = typeof options.file === 'string' && options.file.trim() !== '' ? options.file.trim() : DEFAULT_FILE
   const isTelling = options.tellClaude !== false
@@ -1340,6 +1352,17 @@ export const register: Register = (on, options) => {
                       <Text dimColor>{dv.escalations[item.id]}</Text>
                     )}
                     {isFirst(item) && (item.response ? answered(item) : controls(item))}
+                    {isFirst(item) && !item.response && (
+                      <Box flexDirection="row">
+                        <Button
+                          key={`opinion:${item.id}`}
+                          label="Second opinion"
+                          onPress={() => {
+                            void askOpinion($, file, isTelling, item.id)
+                          }}
+                        />
+                      </Box>
+                    )}
                   </Box>
                 </Box>
               ))}
