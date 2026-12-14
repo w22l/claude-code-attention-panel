@@ -731,14 +731,17 @@ async function runOpinionJob($: EngineInterface, deps: RouterDeps, request: Opin
     all[request.id] = stored
     isWritten = true
   })
-  // Written, the comment is the store's: a start since then reads it from there.
-  if (!isWritten || started !== generation) {
+  if (!isWritten) {
     await note($, root, { ...entry, outcome: 'stopped', why: RESTARTED, reasoning })
 
     return
   }
-  opinionWrites += 1
-  storedOpinions.set(request.id, stored)
+  // Written, the comment is the store's: a start since the write reads it from there, so only
+  // this start's own view of it is updated here.
+  if (started === generation) {
+    opinionWrites += 1
+    storedOpinions.set(request.id, stored)
+  }
   await note($, root, { ...entry, outcome: 'answered', reasoning })
 }
 

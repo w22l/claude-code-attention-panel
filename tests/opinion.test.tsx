@@ -177,7 +177,8 @@ test('Gemini G6: a stored entry with an empty persona, or an at that is too long
     good: one(1),
     blank: { ...one(2), persona: '' },
     format: { ...one(3), persona: '​\u0007  ' },
-    long: { ...one(4), at: `${new Date(0).toISOString()}${' '.repeat(64)}` },
+    // A date that parses, padded past 64 characters: only the length refuses it.
+    long: { ...one(4), at: `January 1, 1970 00:00:00 UTC${' '.repeat(60)}` },
     huge: { ...one(5), at: 'x'.repeat(100_000) },
     notDate: { ...one(6), at: 'yesterday-ish' },
   })
