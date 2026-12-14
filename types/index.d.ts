@@ -84,7 +84,7 @@ export type LogEntry = {
   at: string
   id: string
   title: string
-  route: 'owner' | 'delegate' | 'rule' | 'answered-by-owner'
+  route: 'owner' | 'delegate' | 'rule' | 'answered-by-owner' | 'opinion'
   reason?: string
   hits?: Category[]
   label?: string
@@ -99,6 +99,9 @@ export type LogEntry = {
   why?: string
   overturned?: boolean
 }
+// A persona's stored second opinion on an item: valid while `fp` (fingerprint) and `seen` (what the pane shows) still match.
+export type Opinion = { fp: string; seen: string; persona: string; leaning: string; reasons: string; at: string }
+export type OpinionView = { state: 'waiting' | 'thinking' | 'done'; persona: string; text?: string; at?: string }
 export type DelegationView = {
   mode: Mode
   persona: string
@@ -109,6 +112,7 @@ export type DelegationView = {
   running?: string // item id being answered
   reasons: Record<string, string> // item id -> "kept for you: publish"
   escalations?: Record<string, string> // item id -> the delegate's reasoning for escalating it, clipped
+  opinions?: Record<string, OpinionView> // item id -> its second opinion's state
 }
 // The guided setup's step and what the owner has entered so far; null when setup is closed.
 export type SetupView = { step: 1 | 2 | 3 | 4 | 5 | 6; draft: Record<string, string> } | null
