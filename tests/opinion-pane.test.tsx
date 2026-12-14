@@ -262,7 +262,7 @@ test('C3: stored comments reach the pane when the list could not be read at sess
   expect(latest?.opinions?.a).toMatchObject({ state: 'done', text: 'Yes. Why.' })
 })
 
-test('G4: a closed item ahead of an open one with the same id leaves the open one its button, and its comment is kept', async ($, on) => {
+test('Gemini G4: a closed item ahead of an open one with the same id leaves the open one its button, and its comment is kept', async ($, on) => {
   const X: Entry = { id: 'x', kind: 'sign-off', title: 'Open x' }
   const { world, spawns } = opinions(on, list({ ...X, title: 'Closed x', done: true }, X))
   await $.session.start(START)

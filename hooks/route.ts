@@ -712,12 +712,18 @@ async function runOpinionJob($: EngineInterface, deps: RouterDeps, request: Opin
   await note($, root, { ...entry, outcome: 'answered', reasoning })
 }
 
+// The same stored comment: every field alike.
+const isSameOpinion = (a: Opinion | undefined, b: Opinion): boolean =>
+  a !== undefined && a.fp === b.fp && a.seen === b.seen && a.at === b.at && a.persona === b.persona && a.leaning === b.leaning && a.reasons === b.reasons
+
 // Every pass: reads the stored comments for the pane and, while the list can be read,
 // drops those whose item is gone, done, answered or reworded (by `fp` and `seen`), and
 // the waiting requests whose item changed. A list that is missing or broken prunes nothing.
 async function refreshOpinions($: EngineInterface, deps: RouterDeps, root: string): Promise<void> {
   const writes = opinionWrites
   let stored = await loadOpinions($, root)
+  // The entries this pass deleted from the store, as they were.
+  const pruned = new Map<string, Opinion>()
   if (await deps.isListRead()) {
     // A press, and a comment, names the first open item with an id.
     const items = await deps.items()
@@ -738,16 +744,24 @@ async function refreshOpinions($: EngineInterface, deps: RouterDeps, root: strin
       opinionQueue.splice(i, 1)
       opinionViews.delete(request.id)
     }
-    if (Object.entries(stored).some(([id, one]) => !isCurrent(id, one))) {
-      // Checked again inside the turn: a comment written meanwhile for the item as it is now stays.
+    const stale = Object.entries(stored).filter(([id, one]) => !isCurrent(id, one))
+    if (stale.length > 0) {
+      // Only an entry still as it was found stale goes: a comment written meanwhile (for the item
+      // as it is now, which the items read above may not show, or by another session) stays.
       await editOpinions($, root, all => {
-        for (const [id, one] of Object.entries(all)) if (!isCurrent(id, one)) delete all[id]
+        for (const [id, one] of stale) {
+          if (!isSameOpinion(all[id], one)) continue
+          delete all[id]
+          pruned.set(id, one)
+        }
       })
       stored = await loadOpinions($, root)
     }
   }
-  // A comment written while this read was under way is newer than what was read: the next pass takes it.
+  // A comment written while this read was under way is newer than what was read: the next pass
+  // takes it. What this pass pruned leaves the pane all the same.
   if (writes === opinionWrites) storedOpinions = new Map(Object.entries(stored))
+  else for (const [id, one] of pruned) if (isSameOpinion(storedOpinions.get(id), one)) storedOpinions.delete(id)
 }
 
 // The owner asks for a second opinion on an item. Returns a toast to show, or undefined.

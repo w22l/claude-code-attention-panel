@@ -9,7 +9,7 @@ import { formatOf } from '../hooks/format'
 import { OPINION_INSTRUCTION, hash, loadOpinions } from '../hooks/opinion'
 import { DEFAULT_MODEL, STARTERS } from '../hooks/personas'
 import { fakeEngine, ran as fakeRan, streamed } from './fake-engine'
-import { ADD, FILE, PANE, START, list, saved, session } from './world'
+import { ADD, FILE, PANE, RESOLVE, START, list, saved, session } from './world'
 import type { Entry, Tooling } from './world'
 
 const tool = ($: unknown): Tooling => ($ as { tool: Tooling }).tool
@@ -574,7 +574,7 @@ test('a waiting request whose item was answered is dropped and frees its slot', 
   await ui.unmount()
 })
 
-test('G1: a mirror that resumes late does not put back a view a later mirror replaced', async ($, on) => {
+test('Gemini G1: a mirror that resumes late does not put back a view a later mirror replaced', async ($, on) => {
   const { world, spawns } = opinions($, on, { initial: list(DB), isAuto: true })
   // Armed, the next read of the delegation view waits until the test lets it go.
   let isArmed = false
@@ -605,5 +605,77 @@ test('G1: a mirror that resumes late does not put back a view a later mirror rep
   await world.clock.advance(100)
   // The held mirror wrote the view as it is now, not the `waiting…` it began with.
   expect((await view($)).opinions?.['pick-db']).toMatchObject({ state: 'done', text: 'Postgres. It is the team standard.' })
+  await ui.unmount()
+})
+
+// Once armed, the `nth` read of the stored comments from then on waits until the test lets it go.
+function opinionReads(world: World) {
+  let left = 0
+  let release: (() => void) | undefined
+  world.storeHold = key => {
+    if (key !== `opinions:${ROOT}` || left === 0) return undefined
+    left -= 1
+    if (left > 0) return undefined
+
+    return new Promise<void>(resolve => {
+      release = resolve
+    })
+  }
+
+  return {
+    arm: (nth: number) => {
+      left = nth
+    },
+    isHeld: () => release !== undefined,
+    release: () => release?.(),
+  }
+}
+
+test('Gemini G2: a comment written for a reworded item between a pass\'s check and its edit is kept', async ($, on) => {
+  const A = asked('a')
+  const { world } = opinions($, on, { initial: list(A) })
+  const hold = opinionReads(world)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  // A comment whose item is gone: the next pass prunes it. Its edit (the second read) waits.
+  world.store[`opinions:${ROOT}`] = { gone: storedFor(asked('gone')) }
+  hold.arm(2)
+  await world.clock.advance(5000)
+  expect(hold.isHeld()).toBe(true)
+
+  // Meanwhile `a` is reworded and a comment for its new wording is written (another session's, say).
+  const A2 = { ...A, title: 'Which name for a, now?' }
+  await add($, world, { id: 'a', kind: 'decision', title: A2.title, answer_type: 'choice', options: ['a', 'b'] })
+  world.store[`opinions:${ROOT}`] = { ...opinionsOf(world), a: storedFor(A2) }
+  hold.release()
+  await world.clock.advance(100)
+
+  expect(Object.keys(opinionsOf(world))).toEqual(['a'])
+  expect(opinionsOf(world).a?.fp).toBe(hash(fingerprint(A2 as ActionItem)))
+})
+
+test('Gemini G5: a pass that prunes while a comment is written still takes the pruned one off the pane', async ($, on) => {
+  const { world, finish } = opinions($, on, { initial: list(asked('a'), asked('b')) })
+  world.store[`opinions:${ROOT}`] = { a: storedFor(asked('a')) }
+  const hold = opinionReads(world)
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+  await world.clock.advance(5000)
+  expect((await view($)).opinions?.a?.state).toBe('done')
+  await ui.press({ key: 'opinion:b' })
+  await world.clock.advance(100)
+
+  // `a` is closed; the pass that prunes its comment waits on its first read while b's comment is written.
+  hold.arm(1)
+  await tool($).call({ tool: RESOLVE, id: 'a' })
+  await world.clock.advance(100)
+  expect(hold.isHeld()).toBe(true)
+  await finish(0)
+  expect(Object.keys(opinionsOf(world)).sort()).toEqual(['a', 'b'])
+  hold.release()
+  await world.clock.advance(100)
+
+  expect(Object.keys(opinionsOf(world))).toEqual(['b'])
+  expect(Object.keys((await view($)).opinions ?? {})).toEqual(['b'])
   await ui.unmount()
 })
