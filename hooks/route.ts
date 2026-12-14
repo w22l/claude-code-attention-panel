@@ -3,7 +3,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type { ActionItem, DelegationView, LogEntry, Opinion, OpinionView, Persona, Reply, Settings, StandingRule, Verdict } from '../types'
 import { runDelegate, runOpinion, sweepRuns } from './delegate'
-import { firstOpenOf, formatOf } from './format'
+import { formatOf } from './format'
 import { fingerprint, judge } from './gate'
 import { appendLog, forgetStale } from './log'
 import { editOpinions, hash, loadOpinions } from './opinion'
@@ -676,9 +676,9 @@ async function pumpOpinion($: EngineInterface, deps: RouterDeps, request: Opinio
 
 // Whether the item is still the one the owner asked about: open, unanswered, and read as it was.
 async function isStillAsked(deps: RouterDeps, request: OpinionJob): Promise<boolean> {
-  const now = firstOpenOf(await deps.items(), request.id)
+  const now = (await deps.items()).find(item => item.id === request.id)
 
-  return now !== undefined && !now.response && fingerprint(now) === request.fp && deps.shownOf(now) === request.seen
+  return now !== undefined && !now.done && !now.response && fingerprint(now) === request.fp && deps.shownOf(now) === request.seen
 }
 
 async function runOpinionJob($: EngineInterface, deps: RouterDeps, request: OpinionJob, started: number): Promise<void> {
@@ -759,14 +759,15 @@ async function refreshOpinions($: EngineInterface, deps: RouterDeps, root: strin
   // The entries this pass deleted from the store, as they were.
   const pruned = new Map<string, Opinion>()
   if (await deps.isListRead()) {
-    // A press, and a comment, names the first open item with an id.
-    const items = await deps.items()
+    // A press, and a comment, names the first item with an id (done or not), as the pane's controls do.
+    const firsts = new Map<string, ActionItem>()
+    for (const item of await deps.items()) if (!firsts.has(item.id)) firsts.set(item.id, item)
     // A pass that began before a start reads for a session that is gone.
     if (started !== generation) return
     const openNow = (id: string): ActionItem | undefined => {
-      const item = firstOpenOf(items, id)
+      const item = firsts.get(id)
 
-      return item && !item.response ? item : undefined
+      return item && !item.done && !item.response ? item : undefined
     }
     const isCurrent = (id: string, one: Opinion): boolean => {
       const item = openNow(id)
@@ -806,9 +807,9 @@ async function refreshOpinions($: EngineInterface, deps: RouterDeps, root: strin
 // the request waits in the session's queue and its comment goes to the mod's store.
 export async function requestOpinion($: EngineInterface, deps: RouterDeps, id: string): Promise<string | undefined> {
   if (kickPump === undefined) return undefined
-  // A press names the first open item with the id.
-  const item = firstOpenOf(await deps.items(), id)
-  if (!item || item.response) return undefined
+  // A press names the first item with the id, done or not: the one the pane draws controls on.
+  const item = (await deps.items()).find(one => one.id === id)
+  if (!item || item.done || item.response) return undefined
   const { persona } = await loadSettings($, await deps.root())
   // From here to the push nothing waits, so two quick presses cannot both pass.
   if (opinionInFlight === id || opinionQueue.some(request => request.id === id)) return undefined

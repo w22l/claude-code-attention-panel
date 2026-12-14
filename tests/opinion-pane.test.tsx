@@ -1,6 +1,10 @@
 import type { ProcessRunResult } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
+import type { ActionItem } from '../types'
+import { formatOf } from '../hooks/format'
+import { fingerprint } from '../hooks/gate'
+import { hash } from '../hooks/opinion'
 import { PANE, START, list, saved, session } from './world'
 import type { Entry } from './world'
 
@@ -48,6 +52,8 @@ function opinions(on: Parameters<typeof session>[0], initial: string, options: {
   return { world, spawns, finish }
 }
 
+// What the pane reads an item as (register.tsx's shownOf).
+const shownOf = (item: ActionItem): string => JSON.stringify([item.kind, item.title, item.detail, item.path, item.recommendation, formatOf(item)])
 const labelOf = async (ui: Pane, id: string) => (await ui.find({ key: `opinion:${id}` }))?.text
 const COMMENT = /^Second opinion from /
 const commentOf = async (ui: Pane) => (await ui.findAll({ type: 'Text', text: COMMENT })).map(one => one.text)
@@ -262,22 +268,27 @@ test('C3: stored comments reach the pane when the list could not be read at sess
   expect(latest?.opinions?.a).toMatchObject({ state: 'done', text: 'Yes. Why.' })
 })
 
-test('Gemini G4: a closed item ahead of an open one with the same id leaves the open one its button, and its comment is kept', async ($, on) => {
+test('Gemini G4 (revised): an open item behind a closed one with the same id gets no button, no comment and no run', async ($, on) => {
   const X: Entry = { id: 'x', kind: 'sign-off', title: 'Open x' }
   const { world, spawns } = opinions(on, list({ ...X, title: 'Closed x', done: true }, X))
+  // A comment stored for the open x by hand: the first item with the id is the closed one, so it is not shown and is pruned.
+  world.store['opinions:/proj'] = {
+    x: { fp: hash(fingerprint(X as ActionItem)), seen: hash(shownOf(X as ActionItem)), persona: 'generalist', leaning: 'Approve', reasons: 'Fine.', at: new Date(NOW - 60_000).toISOString() },
+  }
   await $.session.start(START)
   const ui = await $.ui.mount(PANE)
+  await world.clock.advance(5000)
 
-  expect((await ui.findAll({ key: 'opinion:x' })).length).toBe(1)
-  await ui.press({ key: 'opinion:x' })
+  // As for the answer controls, only the first item with the id (done or not) draws a Second opinion.
+  expect(await ui.find({ key: 'opinion:x' })).toBeUndefined()
+  expect(await commentOf(ui)).toEqual([])
+  expect((world.store['opinions:/proj'] as Record<string, unknown> | undefined)?.x).toBeUndefined()
+  // No press can name the open x, and no run starts for it. (requestOpinion's refusal is the base
+  // code's selection, restored; the kit loads a test's own import of hooks/route.ts apart from the
+  // mod's, so it is not called directly here.)
   await world.clock.advance(1000)
-  expect(spawns.length).toBe(1)
-  expect((world.store['opinions:/proj'] as Record<string, unknown> | undefined)?.x).toBeDefined()
-  // Routing passes come and go: the comment stays, in the store and under the open item.
-  await world.clock.advance(12_000)
-  expect((world.store['opinions:/proj'] as Record<string, unknown> | undefined)?.x).toBeDefined()
-  expect(await commentOf(ui)).toEqual(['Second opinion from generalist (today): Postgres. It is the team standard.'])
+  expect(spawns.length).toBe(0)
+  expect(await commentOf(ui)).toEqual([])
   expect(world.prompts).toEqual([])
-  expect(saved(world)[1]?.response).toBeUndefined()
   await ui.unmount()
 })
