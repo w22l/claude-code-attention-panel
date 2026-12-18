@@ -1,6 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { ActionItem } from '../types'
+import { notifyKeyOf } from './digest'
 import { isOpen } from './format'
 import { awayMinutesOf, cleanText, clip, isAway, lastActiveShared, loadNotified, markBatch, markCancelled, nameOf, noteActive, takeNotified, unmarkCancelled } from './projects'
 
@@ -47,10 +48,11 @@ export function notifyText(project: string, title: string, includeTitle: boolean
 }
 
 // Keyed by the list's absolute path, the same for every session and project that reads that list.
-// The path and the id are untrusted text (a hand-edited registry, a hand-edited list): cleaned
-// here, the one place a key is made, so sending and taking back always name the same key.
-const keyOf = (list: string, id: string): string => `blocked:${cleanText(list)}:${cleanText(id)}`
-const batchKeyOf = (list: string, at: number): string => `blocked:${cleanText(list)}:batch:${at}`
+// The path and the id are untrusted text (a hand-edited registry, a hand-edited list) and of any
+// length: hashed (notifyKeyOf), so the key stays within the host's 64 characters and sending and
+// taking back always name the same key. 0.8.0 put them in as text, and the host refused most.
+const keyOf = (list: string, id: string): string => notifyKeyOf('blocked', list, id)
+const batchKeyOf = (list: string, at: number): string => notifyKeyOf('blocked', list, 'batch', String(at))
 
 // What a pass needs of the mod: the project, the list's absolute path, the list as the pane last
 // read it, whether the list file is there (a failed read and a missing file look the same on the
@@ -158,6 +160,31 @@ export function watchActivity(on: Parameters<Register>[0], pane: string): void {
 
     return next(e)
   })
+}
+
+// Whether the owner counts as away now, by this session's activity and the others' (in the store),
+// with the same `notifyAwayMinutes`. A session that has seen nothing yet counts from now.
+export async function isOwnerAway($: EngineInterface): Promise<boolean> {
+  const now = await $.clock.now()
+  lastActive ??= now
+  const shared = await lastActiveShared($)
+
+  return isAway(Math.max(lastActive, shared ?? -Infinity), now, options.awayMinutes)
+}
+
+// Whether this session itself saw the owner recently: its own last activity (or its start) within
+// `notifyAwayMinutes`. Another session's activity does not count here: a toast in this session
+// would land where the owner is not looking.
+export async function isActiveHere($: EngineInterface): Promise<boolean> {
+  const now = await $.clock.now()
+
+  return lastActive !== undefined && !isAway(lastActive, now, options.awayMinutes)
+}
+
+// A session start is where the owner's absence is counted from, whatever the list holds: the
+// first pass seeds it only once a list can be parsed, and an unseeded clock would read as now.
+export async function noteSessionStart($: EngineInterface): Promise<void> {
+  lastActive ??= await $.clock.now()
 }
 
 // Takes back the notification of every announced item that is no longer open and unanswered,

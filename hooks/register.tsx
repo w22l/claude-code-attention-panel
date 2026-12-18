@@ -2,14 +2,17 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { ActionItem, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
-import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, ageOf, clean, formatOf, isEntry, isOpen, parse, readAnswer, text } from './format'
+import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, ageOf, clean, formatOf, isEntry, isOpen, parse, plural, readAnswer, text } from './format'
 import { markOverturned } from './log'
-import { OWNER_ORIGINS, configureNotify, kickNotify, noteActivity, noteTurn, startNotify, watchActivity } from './notify'
+import { OWNER_ORIGINS, configureNotify, kickNotify, noteActivity, noteSessionStart, noteTurn, startNotify, watchActivity } from './notify'
 import { hash } from './opinion'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
 import { type By, type RouterDeps, changeDelegation, isOwnersNow, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
 import { closeAll, drawAll, openAll, refreshAll } from './all-projects'
+import { configureDaily, kickDaily, resetDaily } from './digest-daily'
+import { closeDigest, drawDigest, openDigest, refreshDigest } from './digest-view'
 import { countOthers, isMissing, loadProjects, registerProject } from './projects'
+import { STALE_MARK, configureStale, kickStale, staleHeader, startStale, waitingStale } from './stale'
 import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
 
 const PANE = 'attention'
@@ -107,8 +110,6 @@ const ownerOf = (key: string, items: ActionItem[]): string | null =>
 
 const groupOf = (item: ActionItem): Group => (KINDS.includes(item.kind) ? item.kind : 'other')
 const today = (): string => new Date().toISOString().slice(0, 10)
-
-const plural = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
 
 // The list belongs to the project the session is in. In a git worktree the
 // session's root is the worktree, so the list is looked up in the main
@@ -230,14 +231,20 @@ async function countElsewhere($: EngineInterface, file: string): Promise<void> {
 // What the projects need of each refresh: the registry kept, the all-projects view read
 // again while it is open (nothing while it is closed), and the count. Never throws.
 async function refreshProjects($: EngineInterface, file: string): Promise<void> {
-  // The view is read after this session's own registration, so it draws the list path just written.
+  // The views are read after this session's own registration, so they draw the list path just written.
   const view = async () => {
     await registerHere($, file)
-    await projectRoot($)
-      .then(async here => refreshAll($, here, await sourceOf($, file)))
-      .catch(() => undefined)
+    await Promise.all([
+      projectRoot($)
+        .then(async here => refreshAll($, here, await sourceOf($, file)))
+        .catch(() => undefined),
+      projectRoot($)
+        .then(async here => refreshDigest($, here, await sourceOf($, file)))
+        .catch(() => undefined),
+    ])
   }
   await Promise.all([view(), countElsewhere($, file).catch(() => undefined)])
+  kickDaily($, { root: () => projectRoot($), file: () => sourceOf($, file) })
 }
 
 function announce($: EngineInterface, state: Board): void {
@@ -327,6 +334,7 @@ async function refresh($: EngineInterface, file: string): Promise<void> {
       isThere: () => sourceOf($, file).then(source => $.fs.exists(source)),
       isOwners: item => projectRoot($).then(here => isOwnersNow($, here, item)),
     })
+    kickStale($, { root: () => projectRoot($), file: () => sourceOf($, file), board: () => read($, board) })
   }
 }
 
@@ -845,6 +853,8 @@ export const register: Register = (on, options) => {
   const isInstructing = options.instructClaude !== false
   const isAutoCapturing = options.autoCapture === true
   configureNotify(options)
+  configureStale(options)
+  configureDaily(options)
   watchActivity(on, PANE)
 
   // The open items when the turn began, and whether this turn is the mod's own
@@ -909,9 +919,13 @@ export const register: Register = (on, options) => {
     // before any routing pass can judge them. Nothing here is waited for.
     startRouting($, routerDeps($, file, isTelling))
     startSetup($)
+    // The reset first: the seed below must outlive it, or absence counts from the first read.
     startNotify()
+    startStale()
     others = 0
     othersAt = undefined
+    resetDaily()
+    await noteSessionStart($).catch(() => undefined)
     // The start waits for the first read, but not for long: a slow disk or a
     // slow git must not hold the session up. The pane and the timer wait for
     // the read itself.
@@ -1028,8 +1042,19 @@ export const register: Register = (on, options) => {
         return { text: SETTINGS_UNSAVED }
       }
     }
+    if (verb === 'digest') {
+      await closeViews($)
+      await closeAll($)
+      // Registered first, so this project is among those read even on a session's first minute.
+      await registerHere($, file)
+      await openDigest($, await projectRoot($), await sourceOf($, file))
+      await $.ui.open({ id: PANE, title: TITLE })
+
+      return { text: 'Digest opened in the attention pane.' }
+    }
     if (verb === 'all') {
       await closeViews($)
+      await closeDigest($)
       // Registered first, so this project is among those read even on a session's first minute.
       await registerHere($, file)
       await openAll($, await projectRoot($), await sourceOf($, file))
@@ -1039,15 +1064,17 @@ export const register: Register = (on, options) => {
     }
     if (verb === 'log' || verb === 'setup') {
       await closeAll($)
+      await closeDigest($)
       if (verb === 'log') await openLog($)
       else await openSetup($, await projectRoot($))
       await $.ui.open({ id: PANE, title: TITLE })
 
       return { text: verb === 'log' ? 'Decision log opened in the attention pane.' : 'Setup opened in the attention pane.' }
     }
-    if (verb !== '') return { text: 'Use /attention, /attention all, /attention mode off|partial|full, /attention log or /attention setup.' }
+    if (verb !== '') return { text: 'Use /attention, /attention all, /attention digest, /attention mode off|partial|full, /attention log or /attention setup.' }
     await closeViews($)
     await closeAll($)
+    await closeDigest($)
     await refresh($, file)
     // The pane takes the keyboard (a request: the surface grants it when the prompt is idle),
     // and the ring starts on the first open item.
@@ -1084,12 +1111,18 @@ export const register: Register = (on, options) => {
     // The all-projects view, when it is open, likewise.
     const elsewhere = await drawAll($, table)
     if (elsewhere !== undefined) return elsewhere
+    // The digest view, likewise.
+    const digest = await drawDigest($, table)
+    if (digest !== undefined) return digest
     const now = await $.clock.now()
     const state = await read($, board)
     const begun = await read($, drafts)
     const dv = await read($, delegation)
     const shown = ORDER.flatMap(group => state.items.filter(item => isOpen(item) && groupOf(item) === group))
     const done = state.items.filter(item => item.done).length
+    // The stale items, marked by their age and counted in a dim line above the list.
+    const stale = new Set(waitingStale(shown, now))
+    const header = staleHeader(stale.size)
     // The pane has the keyboard only where there is one to have: never on the mobile app.
     const hasKeyboard = e.surface !== 'mobile' && e.props.isFocused
     const ring = await read($, focused)
@@ -1377,6 +1410,11 @@ export const register: Register = (on, options) => {
           </Box>
         )}
         {!state.error && shown.length === 0 && <Text dimColor>Nothing is waiting on you.</Text>}
+        {header !== undefined && (
+          <Box marginBottom={1}>
+            <Text dimColor>{header}</Text>
+          </Box>
+        )}
         {ORDER.map(group => {
           const items = shown.filter(item => groupOf(item) === group)
           if (items.length === 0) return null
@@ -1398,7 +1436,14 @@ export const register: Register = (on, options) => {
                       </Box>
                       {ageOf(item.since, now) !== undefined && (
                         <Box flexShrink={0}>
-                          <Text dimColor>{ageOf(item.since, now)}</Text>
+                          {stale.has(item) ? (
+                            <Text dimColor>
+                              {STALE_MARK}
+                              <Text dimColor>{ageOf(item.since, now)}</Text>
+                            </Text>
+                          ) : (
+                            <Text dimColor>{ageOf(item.since, now)}</Text>
+                          )}
                         </Box>
                       )}
                     </Box>

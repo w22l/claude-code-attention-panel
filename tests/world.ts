@@ -125,7 +125,12 @@ export function session(on: On, initial?: string, now?: number) {
 
     return { value: undefined }
   })
+  // The host refuses a notification key over 64 characters (its check: "key is a string of 1 to
+  // 64 characters, with no hidden characters or stray spaces"). Checked here too, on send and on
+  // cancel, so a test with a short path cannot hide a key that a real, longer path would make too long.
+  const MAX_KEY = 64
   on('ui.notify', async (_, e) => {
+    if (e.key !== undefined && (e.key.length < 1 || e.key.length > MAX_KEY)) throw new Error(`key over ${MAX_KEY} characters`)
     world.notifies.push({ text: e.text, title: e.title, key: e.key, store: JSON.parse(JSON.stringify(world.store)) as Record<string, unknown> })
     if (world.notifyHold !== undefined) await world.notifyHold
     if (world.isNotifyFailing) throw new Error('notify failed')
@@ -133,6 +138,7 @@ export function session(on: On, initial?: string, now?: number) {
     return { value: { isSent: true as const, channel: 'client' as const } }
   })
   on('ui.cancelNotify', (_, e) => {
+    if (e.key.length < 1 || e.key.length > MAX_KEY) throw new Error(`key over ${MAX_KEY} characters`)
     world.cancelCalls += 1
     if (world.isCancelFailing) throw new Error('cancel failed')
     world.cancels.push(e.key)

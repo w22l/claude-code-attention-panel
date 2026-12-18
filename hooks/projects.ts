@@ -1,6 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 
-import { ageOf, isOpen, parse } from './format'
+import type { ActionItem } from '../types'
+import { ageOf, clean, isOpen, parseEntries, type Entry } from './format'
 
 // The projects this person has a list in, kept in the store so every session can see
 // the others, and what the pane and the notifications read from them. Everything
@@ -70,10 +71,10 @@ const time = (at: string): number => {
 
 // A path as this mod writes it: absolute and short. A folder may be named anything, so its
 // characters are cleaned where they are drawn, not refused here.
-const isPath = (path: unknown): path is string => typeof path === 'string' && path.startsWith('/') && path.length <= MAX_PATH
+export const isPath = (path: unknown): path is string => typeof path === 'string' && path.startsWith('/') && path.length <= MAX_PATH
 
 // An ISO time as this mod writes it: short, and a date.
-const isTime = (at: unknown): at is string => typeof at === 'string' && at.length <= MAX_AT && !Number.isNaN(Date.parse(at))
+export const isTime = (at: unknown): at is string => typeof at === 'string' && at.length <= MAX_AT && !Number.isNaN(Date.parse(at))
 
 // Within `ms` of now, in either direction: a stored time far in the future is not trusted to stay fresh.
 const isFresh = (at: string, now: number, ms: number): boolean => {
@@ -170,22 +171,35 @@ export async function isMissing($: EngineInterface, file: string): Promise<boole
   return timed($, check, false)
 }
 
-// What a project's list holds that is still open, or undefined when it cannot be read as a list
+// The entries of a project's list that are items, or undefined when it cannot be read as a list
 // (or does not answer in READ_MS). The read is by range, which rejects a directory or a device
-// and takes at most MAX_LIST + 1 bytes.
-async function openItems($: EngineInterface, file: string): Promise<ReturnType<typeof parse>['items'] | undefined> {
+// and takes at most MAX_LIST + 1 bytes; one read in flight per file, shared by every caller.
+async function listEntries($: EngineInterface, file: string): Promise<Entry[] | undefined> {
   const now = await $.clock.now()
   const read = once(`read:${file}`, now, async () => {
     const text = String(await $.fs.read(file, { length: MAX_LIST + 1 }))
     if (text.length > MAX_LIST) return undefined
-    const { items, skipped } = parse(text)
+    const { entries, skipped } = parseEntries(text)
     // Every entry unusable (or nested out of reach): not a list of ours, not an empty one.
-    if (items.length === 0 && skipped > 0) return undefined
+    if (entries.length === 0 && skipped > 0) return undefined
 
-    return items.filter(isOpen)
+    return entries
   }).catch(() => undefined)
 
   return timed($, read, undefined)
+}
+
+// What a project's list holds that is still open, or undefined when it cannot be read.
+async function openItems($: EngineInterface, file: string): Promise<ActionItem[] | undefined> {
+  return (await listEntries($, file))?.map(clean).filter(isOpen)
+}
+
+// Every item of a project's list, open or closed, with the time it was answered when that is
+// a string: the newest `max` (items are added at the end), or undefined when it cannot be read.
+export async function allItems($: EngineInterface, file: string, max: number): Promise<ActionItem[] | undefined> {
+  const entries = await listEntries($, file)
+
+  return entries?.slice(-max).map(one => ({ ...clean(one), ...(typeof one.respondedAt === 'string' ? { respondedAt: one.respondedAt } : {}) }))
 }
 
 export const nameOf = (root: string): string => {
@@ -194,9 +208,12 @@ export const nameOf = (root: string): string => {
   return clip(cleanText(last) || cleanText(root) || '/', MAX_TITLE)
 }
 
+// What may be drawn of a project's root: its last folder's name and its path, cleaned and clipped.
+export const displayOf = (root: string): { name: string; path: string } => ({ name: nameOf(root), path: clip(cleanText(root), MAX_DISPLAY_PATH) })
+
 // One entry per file (the newest, or the current one when it shares the file), the current
 // project first, then newest `at`. `current` is the session's root or its list file.
-function arranged(all: Map<string, ProjectEntry>, current: string): Array<{ root: string; file: string; isCurrent: boolean }> {
+export function arranged(all: Map<string, ProjectEntry>, current: string): Array<{ root: string; file: string; isCurrent: boolean }> {
   const files = new Set([...all].filter(([root, entry]) => root === current || entry.file === current).map(([, entry]) => entry.file))
   const byFile = new Map<string, { root: string; file: string; at: number; isCurrent: boolean }>()
   for (const [root, entry] of all) {
@@ -218,20 +235,32 @@ async function present($: EngineInterface, order: ReturnType<typeof arranged>): 
   return marked.filter(one => one.isCurrent || !one.isMissing)
 }
 
-// The projects as the pane draws them: at most VIEW_PROJECTS, read at the same time, each
-// read caught on its own so one bad list does not blank the others. `currentFile`, the list this
-// session reads, puts this project first even before it is registered.
-export async function readProjects($: EngineInterface, current: string, currentFile?: string): Promise<{ projects: ProjectView[]; moreProjects: number }> {
+// The projects a view shows, in order (this one first), by the rules of the all-projects view:
+// one per list file, those whose list does not exist left out, the current one kept and marked
+// missing when its list is not there. `currentFile`, the list this session reads, puts this
+// project first even before it is registered. The digest view reads the same set.
+export async function shownProjects(
+  $: EngineInterface,
+  current: string,
+  currentFile?: string,
+): Promise<{ order: Array<ReturnType<typeof arranged>[number] & { isMissing: boolean }>; now: number }> {
   const [all, now] = await Promise.all([loadProjects($), $.clock.now()])
   if (currentFile !== undefined && isPath(current) && isPath(currentFile) && ![...all].some(([root, entry]) => root === current || entry.file === currentFile)) {
     all.set(current, { file: currentFile, at: new Date(now).toISOString() })
   }
-  const order = await present($, arranged(all, current))
+
+  return { order: await present($, arranged(all, current)), now }
+}
+
+// The projects as the pane draws them: at most VIEW_PROJECTS, read at the same time, each
+// read caught on its own so one bad list does not blank the others.
+export async function readProjects($: EngineInterface, current: string, currentFile?: string): Promise<{ projects: ProjectView[]; moreProjects: number }> {
+  const { order, now } = await shownProjects($, current, currentFile)
   const shown = order.slice(0, VIEW_PROJECTS)
   const projects = await Promise.all(
     shown.map(async ({ root, file, isCurrent, isMissing: isGone }): Promise<ProjectView> => {
-      const name = nameOf(root)
-      const base = { root, name, display: { name, path: clip(cleanText(root), MAX_DISPLAY_PATH) }, file, isCurrent }
+      const display = displayOf(root)
+      const base = { root, name: display.name, display, file, isCurrent }
       if (isGone) return { ...base, open: [], moreItems: 0, isMissing: true }
       const found = await openItems($, file)
       if (!found) return { ...base, open: [], moreItems: 0, error: 'unreadable' }

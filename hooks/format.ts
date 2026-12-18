@@ -75,17 +75,28 @@ export function formatOf(item: ActionItem): Format {
 }
 
 export const isOpen = (item: ActionItem): boolean => !item.done
+
+// A count with its noun, singular for one.
+export const plural = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
 const DAY = 24 * 60 * 60 * 1000
+
+// Whole days since the date an item was raised (its UTC midnight): what its drawn age and
+// its staleness are both counted from. Nothing when the date is missing, cannot be read, or is still to come.
+export function daysOf(since: unknown, now: number): number | undefined {
+  if (typeof since !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(since)) return undefined
+  const raised = Date.parse(`${since.slice(0, 10)}T00:00:00Z`)
+  if (Number.isNaN(raised)) return undefined
+  const days = Math.floor((now - raised) / DAY)
+
+  return days < 0 ? undefined : days
+}
 
 // How long an item has waited, from the date it was raised: today, then days,
 // then whole weeks from the fourteenth day. Nothing when the date is missing,
 // cannot be read, or is still to come.
 export function ageOf(since: unknown, now: number): string | undefined {
-  if (typeof since !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(since)) return undefined
-  const raised = Date.parse(`${since.slice(0, 10)}T00:00:00Z`)
-  if (Number.isNaN(raised)) return undefined
-  const days = Math.floor((now - raised) / DAY)
-  if (days < 0) return undefined
+  const days = daysOf(since, now)
+  if (days === undefined) return undefined
   if (days === 0) return 'today'
 
   return days < 14 ? `${days}d` : `${Math.floor(days / 7)}w`
@@ -122,14 +133,19 @@ export function clean(one: Entry): ActionItem {
 // An entry is an item when it has an id and a title to show. Anything else in
 // the array is counted, so the pane can say that something was left out.
 export function parse(text: string): { items: ActionItem[]; skipped: number } {
+  const { entries, skipped } = parseEntries(text)
+
+  return { items: entries.map(clean), skipped }
+}
+
+// The entries that are items, as written in the file (not yet cleaned), and the count of the rest.
+export function parseEntries(text: string): { entries: Entry[]; skipped: number } {
   const parsed: unknown = JSON.parse(text)
   if (!Array.isArray(parsed)) throw new Error('not an array')
-  const items = parsed
-    .filter(
-      (one): one is Entry => isEntry(one) && typeof one.id === 'string' && one.id !== '' && typeof one.title === 'string' && one.title !== '',
-    )
-    .map(clean)
+  const entries = parsed.filter(
+    (one): one is Entry => isEntry(one) && typeof one.id === 'string' && one.id !== '' && typeof one.title === 'string' && one.title !== '',
+  )
 
-  return { items, skipped: parsed.length - items.length }
+  return { entries, skipped: parsed.length - entries.length }
 }
 

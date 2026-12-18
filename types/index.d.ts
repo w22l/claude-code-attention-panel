@@ -98,6 +98,8 @@ export type LogEntry = {
   // Why a run's outcome was not an answer written to the item.
   why?: string
   overturned?: boolean
+  // When the owner overturned it (ISO time); entries from before 0.9.0 have none.
+  overturnedAt?: string
 }
 // A persona's stored second opinion on an item: valid while `fp` (fingerprint) and `seen` (what the pane shows) still match.
 export type Opinion = { fp: string; seen: string; persona: string; leaning: string; reasons: string; at: string }
@@ -133,6 +135,15 @@ export type AllProjectsView = {
   // The first read of the registry failed: nothing to show yet, and the view says so.
   isUnread?: true
 } | null
+// The digest view as drawn: the header, and per project its cleaned name and path, a status
+// (`quiet`, `list unreadable`) and the section lines, all cleaned and clipped. Null while closed.
+export type DigestView = {
+  header: string
+  projects: Array<{ name: string; path: string; isCurrent: boolean; status?: 'quiet' | 'list unreadable'; lines: string[] }>
+  moreProjects: number
+  // The first read of the registry failed: nothing to show yet, and the view says so.
+  isUnread?: true
+} | null
 
 declare module 'claude-code' {
   interface PluginState {
@@ -145,6 +156,8 @@ declare module 'claude-code' {
       logView: Shaped<boolean>
       // The all-projects view, while it is open.
       allProjects: Shaped<AllProjectsView>
+      // The digest view, while it is open.
+      digest: Shaped<DigestView>
       // The item whose control holds the keyboard ring, if any.
       focused: Shaped<string | null>
     }
