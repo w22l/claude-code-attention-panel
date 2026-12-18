@@ -1,7 +1,7 @@
 {
   "name": "attention-panel",
-  "version": "0.7.0",
-  "description": "Side pane listing what is waiting on you in the current project, where you answer with buttons, ticks or a typed line, and can hand routine questions to a delegate agent and ask a persona for a second opinion",
+  "version": "0.8.0",
+  "description": "Side pane listing what is waiting on you in the current project, where you answer with buttons, ticks or a typed line, and can hand routine questions to a delegate agent ask a persona for a second opinion, see every project's open items in one view, and get a notification when something blocked waits on you while you are away",
   "license": "MIT",
   "types": "./types/index.d.ts",
   "userConfig": {

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.0
+
+All projects, and notifications when you are away. 2026-12-18.
+
+- `/attention all` shows the open items of every project the mod has seen, the current one first, then the others by most recent activity: at most 20 projects and 5 items each, with `+ N more`. A list that cannot be read shows `list unreadable` and does not hold up the rest. It is read-only: no buttons on items, nothing written to any list, and it says `To answer, use the session in that project.` While it is open the lists are read every five seconds.
+- The status line adds ` · N in other projects`. The count is worked out at most once a minute, and not at all while no other project is registered.
+- A registry of projects in the mod's store: a session adds its project at start (and again when the entry is over an hour old or the list moved), up to 50 projects, none older than 90 days. A project appears once you have had a session in it with this version.
+- A `blocked` item that appears while you are away raises one notification through your own notification channel, once for each item, even with two sessions open on the project. It is taken back when the item is answered, closed or removed.
+- You are away after `notifyAwayMinutes` (default 10; `0` means always) without activity. Activity is your own prompts and commands, the turns they start, and presses, submitted fields and keyboard moves in the pane, in any session. Prompts from plugins, scripts, delegates, the mod or other sessions do not count. Items already open when a session starts are never notified.
+- Three new options: `notifyBlocked` (on), `notifyAwayMinutes` (10), `notifyIncludeTitle` (on; off hides the title from the notification).
+- Best effort across sessions: two sessions rarely both notify. The registry, the notified record and the activity time sit in the same unguarded store file as the other keys, and a hand-edited registry entry can make the mod read another file as a list (read-only; only kind, title and age are shown).
+- 389 tests in all; every 0.7.0 test still passes.
+
 ## 0.7.0
 
 Second opinion. Ask your active persona which way an open item leans, and why. Nothing is sent to a model until you press the button.

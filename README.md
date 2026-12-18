@@ -4,7 +4,7 @@ A Claude Code mod that keeps a pane beside the chat listing what is waiting on y
 
 Long sessions bury the moments where Claude needs you. This pane keeps them in one place until you deal with them.
 
-With delegation turned on, a separate agent can answer routine items in your place; see [Delegated answers](#delegated-answers). On any open item you can also ask a persona for a second opinion; see [Second opinion](#second-opinion).
+With delegation turned on, a separate agent can answer routine items in your place; see [Delegated answers](#delegated-answers). On any open item you can also ask a persona for a second opinion; see [Second opinion](#second-opinion). To see what waits in every project at once, run `/attention all`; see [All projects](#all-projects). When something blocks Claude and you are away, the mod can notify you; see [Notifications](#notifications).
 
 The list keeps itself: the mod tells Claude about it in every project, gives Claude two tools to add and resolve items, and flags any answer that asks you for something without listing it. The status line shows how many items are open even when the pane is closed.
 
@@ -20,6 +20,8 @@ The list keeps itself: the mod tells Claude about it in every project, gives Cla
 - [Options](#options)
 - [Delegated answers](#delegated-answers)
 - [Second opinion](#second-opinion)
+- [All projects](#all-projects)
+- [Notifications](#notifications)
 - [Troubleshooting](#troubleshooting)
 - [What the mod touches](#what-the-mod-touches)
 - [Disclaimer](#disclaimer)
@@ -140,7 +142,7 @@ Type:
 /attention
 ```
 
-The pane opens and the command reports how many items are open and which file they came from. On a wide terminal the pane also opens by itself when a session starts; on a narrow one, use the command.
+The pane opens and the command reports how many items are open and which file they came from. Other forms of the command: `/attention all` (every project, see [All projects](#all-projects)), `/attention mode off|partial|full`, `/attention log` and `/attention setup`. On a wide terminal the pane also opens by itself when a session starts; on a narrow one, use the command.
 
 ### 4. Claude keeps the list current
 
@@ -345,6 +347,9 @@ Nothing in the file is dropped silently:
 | Tell Claude when you answer (`tellClaude`) | on | After you answer an item in the pane, send Claude a short prompt so it acts at once. Off: the answer is only saved in the file |
 | Tell Claude to keep the list (`instructClaude`) | on | Add the instruction to Claude's system prompt and register the `attention_add` and `attention_resolve` tools. Off: the mod only reads the list |
 | Ask Claude automatically when an ask is missed (`autoCapture`) | off | When an answer asks you for something and the list did not change, send Claude the prompt to list it without waiting for you to press the button. Costs one short extra turn each time it fires |
+| Notify when something is blocked on you (`notifyBlocked`) | on | Raise one notification when a blocked item appears while you are away. See [Notifications](#notifications) |
+| Minutes before you count as away (`notifyAwayMinutes`) | 10 | How long without activity before you count as away. `0` means always away. A value that is not a number, or is negative, means 10 |
+| Show the item's title in the notification (`notifyIncludeTitle`) | on | Off: the notification only says an item is blocked and waiting on you |
 
 Change them in the plugin's settings in the config menu. Use a relative path to give every project its own list at the same place, for example `docs/action-items.json`. An absolute path points every project at one shared list.
 
@@ -510,6 +515,70 @@ You can ask about an item the mod keeps for you (credentials, irreversible actio
 
 Each run is logged. `/attention log` shows it as an `opinion` entry with the time, id, route and outcome; the leaning is in the log export only.
 
+## All projects
+
+`/attention all` opens the pane on a view of every project the mod has seen, so you do not have to go from session to session to find what is waiting. It shows the open items of each project, the project you are in first, then the others with the most recently active first.
+
+```
+All projects
+claude-code-attention-panel (this project)   2 waiting
+  1. decision  Which database for the cache?  2d
+  2. blocked  Need the production password  5h
+payments-api                                 1 waiting
+  /Users/you/code/payments-api
+  1. sign-off  Approve the release notes  1d
+old-site                                     list unreadable
+```
+
+- Each project shows its folder's name, then its open items: the kind, the title (clipped to 60 characters) and how long it has waited. At most 5 items a project, then `+ N more`. Other projects also show their path.
+- At most 20 projects are read; the rest are summarised as `+ N more projects`.
+- A list that is missing, is not valid, is too big or does not answer within three seconds shows `list unreadable` for that project. The others still draw.
+- While the view is open, the lists are read again every five seconds. Nothing is read for it while it is closed.
+- It is read-only. There are no buttons on the items, and nothing is written to any list. At the bottom it says `To answer, use the session in that project.` An answer reaches Claude through the session that asked, so answering happens there.
+- **Close** returns you to the list, and running `/attention`, `/attention log` or `/attention setup` replaces the view.
+
+The status line adds ` · N in other projects` when open items wait elsewhere, for example `2 waiting on you · 3 in other projects`. The count is worked out at most once a minute, from the same lists (at most 20 projects), and is not worked out at all while no other project is registered.
+
+### Which projects it knows
+
+The mod keeps a list of projects in its store (the `projects` key). A session adds its own project when it starts, with the project root and the absolute path of its list, and again only when the stored time is over an hour old or the list's path changed. The root is the main checkout when you are in a git worktree, as for the list. So a project appears in the view after you have opened a session in it with this version, and not before.
+
+- At most 50 projects are kept. Adding one past that drops the one seen longest ago.
+- A project not seen for 90 days is dropped the next time any session writes the list of projects.
+- Two entries that point at the same list file are shown once.
+- Entries are checked when read; one that is not whole is ignored.
+
+### Limits of the projects list
+
+The registry (`projects`), the record of notified items and the activity time live in the same unguarded store file as the settings and the log. Claude's ordinary file tools could edit that file. A hand-edited registry entry can make the mod read another file as a list. The read is read-only, the file is parsed as JSON and only an item's kind, title and age are shown, but the mod would read it. Entries that are not an absolute path or not whole are ignored.
+
+## Notifications
+
+When an item of kind `blocked` appears and you are away, the mod raises one notification: **Blocked in <project>**, with the item's title as its text. Nothing else notifies: not decisions, sign-offs or reviews.
+
+- **Once for each item.** It is not raised again, even in another session.
+- **Only when you are away.** You are away when you have done nothing for 10 minutes (the `notifyAwayMinutes` option). What counts as activity is what you do yourself: a prompt or a command you send (from the terminal, Remote Control or a Slack ping), the turn it starts, and a press, a submitted field or a move of the keyboard in the pane. Typing in a field does not count, until you submit it. Prompts sent by plugins, scripts, delegates, the mod itself, a `/loop` or other sessions do not count: they would keep you "active" exactly while Claude works on without you.
+- **Shared across sessions.** Activity in one session counts for all of them (it is written to the mod's store at most once a minute), so being busy in one project does not make you away in another.
+- **Only for what appears while a session runs.** Items already open when a session starts are never notified by it, and a session that starts later does the same. A list that does not exist yet starts empty, so its first items can notify.
+- **Taken back when answered.** When the item is answered, closed or removed, the notification is cancelled. Any session on the project can do it, and only once.
+- A notification that fails to send is not tried again.
+
+Three options, in the plugin's settings:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `notifyBlocked` | on | Off: nothing is notified |
+| `notifyAwayMinutes` | 10 | Minutes without activity before you count as away. `0` means always away, which is useful for trying it. A value that is not a number, or is negative, means 10 |
+| `notifyIncludeTitle` | on | Off: the notification says `An item is blocked and waiting on you.` and nothing of the item, so nothing shows on a locked screen |
+
+The notification goes through the channel Claude Code uses for your own notifications, so where it lands (desktop, phone) is decided there, not by this mod. The item's title is cleaned of control and invisible characters and clipped to 120 characters first.
+
+Limits to know about:
+
+- The store has no atomic operation. Each session claims the item in the store and reads the claim back before it notifies, so two sessions rarely both notify. It is best effort: in a rare race you could get two. You would not miss one.
+- Notifications work only for projects with a session running. A project with no session is not watched.
+- The notification is taken back only when the list is read cleanly. A deleted or unreadable list does not take it back until the list reads cleanly again.
+
 ## Troubleshooting
 
 | What you see | Likely cause | What to do |
@@ -546,6 +615,9 @@ Each run is logged. `/attention log` shows it as an `opinion` entry with the tim
 - At every session start, whatever the mode, it removes run folders under `~/.claude/attention-panel/runs/` older than 7 days, and it lists the keys of its own store and drops the log, verdicts, lock and second opinions of any other project untouched for 30 days. Settings are kept.
 - It makes no network requests itself. With delegation on, or when you ask for a second opinion, the persona's model may: see [Delegated answers](#delegated-answers) and [Second opinion](#second-opinion).
 - It keeps what you have begun and not sent (ticks, an open reply field) in the session's memory, not in the file.
+- It keeps a registry of the projects you have used it in under the store key `projects` (the root and list path of each, and when last seen; at most 50, none older than 90 days), and a record of the notifications it has raised for each project under `notified:<project root>` (the item ids, when, by which session, and whether it was taken back; the newest 200). It keeps the time you were last active under `active`.
+- When you run `/attention all`, and every minute for the status line count, it reads the list files of the other registered projects (at most 20), read-only. It writes to none of them and tells Claude nothing. It shows only each item's kind, title and age.
+- When a blocked item appears and you are away, it raises a notification through your own notification channel, and cancels it when the item is answered. It sends Claude nothing and writes nothing to the list.
 - It registers one command (`/attention`), one pane and two tools.
 
 The mod is a few files in [`hooks/`](hooks/): `register.tsx` holds the hooks and the pane. Read them before installing.
