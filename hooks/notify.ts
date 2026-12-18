@@ -50,6 +50,8 @@ let sharedAt: number | undefined
 let atStart: Set<string> | undefined
 // The ids open and unanswered at the last pass that read the list.
 let waiting = new Set<string>()
+// Whether the announced items have been looked over once against a list that was read.
+let isSwept = false
 // The ids this session has tried to claim: each is tried once.
 const tried = new Set<string>()
 // One pass at a time, so a cancel cannot overtake the notification it takes back.
@@ -77,13 +79,28 @@ export async function noteActivity($: EngineInterface): Promise<void> {
   }
 }
 
-// Activity is a prompt or a command from the owner, a turn of the main loop, and a press,
+// Whether the next turn of the main loop is the one the owner's own prompt starts. A turn the
+// mod's or another plugin's prompt starts (a delegate's answer, a capture request, a /loop) is
+// not the owner at the keyboard, and must not keep them from counting as away.
+let isOwnerTurnNext = false
+
+// A turn of the main loop started: activity only when the owner's prompt started it. Called by
+// register.tsx's own `turn.start` hook (an event is hooked once without a matcher).
+export async function noteTurn($: EngineInterface): Promise<void> {
+  if (!isOwnerTurnNext) return
+  isOwnerTurnNext = false
+  await noteActivity($)
+}
+
+// Activity is a prompt or a command from the owner, a turn their prompt starts, and a press,
 // a submitted field or a person's move of the ring in the pane. Typing in a field is not.
 // The turn and the ring are heard by register.tsx's own hooks for them (an event is hooked
-// once without a matcher), which call noteActivity. Each hook only records and passes the event on.
+// once without a matcher), which call noteTurn and noteActivity. Each hook only records and
+// passes the event on.
 export function watchActivity(on: Parameters<Register>[0], pane: string): void {
   on('prompt.submit', async ($, e, next) => {
-    if (OWNER_ORIGINS.includes(e.origin.kind)) await noteActivity($)
+    isOwnerTurnNext = OWNER_ORIGINS.includes(e.origin.kind)
+    if (isOwnerTurnNext) await noteActivity($)
 
     return next(e)
   })
@@ -126,7 +143,6 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
   const [root, now] = await Promise.all([deps.root(), $.clock.now()])
   const open = state.items.filter(isOpen)
   const unanswered = new Set(open.filter(item => !item.response).map(item => item.id))
-  const isFirst = atStart === undefined
   if (atStart === undefined) {
     atStart = new Set(open.map(item => item.id))
     lastActive ??= now
@@ -135,7 +151,11 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
   if (state.error === undefined) {
     const isGone = [...waiting].some(id => !unanswered.has(id))
     waiting = unanswered
-    if (isFirst || isGone) await cancelGone($, root, unanswered)
+    // Once at the first clean read (a notification left from before this session), then on each change.
+    if (!isSwept || isGone) {
+      isSwept = true
+      await cancelGone($, root, unanswered)
+    }
   }
   if (!options.isOn) return
   const fresh = open.filter(item => item.kind === 'blocked' && !item.response && !atStart?.has(item.id) && !tried.has(item.id))

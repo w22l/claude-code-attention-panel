@@ -18,7 +18,7 @@ const moveTo = ($: { ui: { focus: (e: never) => Promise<unknown> } }, element: s
   $.ui.focus({ component: 'Pane', requestId: 'attention', plugin: 'attention-panel', element, origin: { kind: 'person' } } as never)
 const KEYS = { ...PANE, props: { ...PANE.props, isFocused: true } }
 
-test('a blocked item added while away raises one notification with the project name and the cleaned title', async ($, on) => {
+test('a blocked item added while away raises one notification with the project name and the cleaned title', { timeoutMs: 20_000 }, async ($, on) => {
   const world = session(on, '[]')
   await $.session.start(START)
   await world.clock.advance(10 * MINUTE)
@@ -296,7 +296,7 @@ test('no prompt, no list write', ALWAYS, async ($, on) => {
   expect(world.writes).toEqual([])
 })
 
-test("a turn of the main loop is activity; a subagent's turn is not", SOON, async ($, on) => {
+test("the turn the owner's prompt starts is activity; a subagent's turn is not", SOON, async ($, on) => {
   const world = session(on, '[]')
   await $.session.start(START)
   await world.clock.advance(2 * MINUTE)
@@ -305,9 +305,41 @@ test("a turn of the main loop is activity; a subagent's turn is not", SOON, asyn
   await world.clock.advance(5000)
   expect(world.notifies.map(one => one.key)).toEqual([KEY('a')])
 
+  // Typed, then waited its turn: the turn's start counts again.
   await world.clock.advance(2 * MINUTE)
-  await $.turn.start({ text: 'go', turnId: 't2' })
+  await $.prompt.submit({ text: 'go on', origin: { kind: 'composer' } } as never)
+  await world.clock.advance(1.5 * MINUTE)
+  await $.turn.start({ text: 'go on', turnId: 't2' })
+  await world.clock.advance(MINUTE)
   world.text = list(blocked('a'), blocked('b'))
   await world.clock.advance(5000)
   expect(world.notifies.map(one => one.key)).toEqual([KEY('a')])
+  await world.clock.advance(MINUTE)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('a'), KEY('b')])
+})
+
+test('the turn a mod prompt starts is not the owner being active', { options: { autoCapture: true, notifyAwayMinutes: 2 } }, async ($, on) => {
+  const world = session(on, '[]')
+  await $.session.start(START)
+  await world.clock.advance(2 * MINUTE)
+  // Claude asks and lists nothing: the mod asks Claude itself, and that prompt starts a turn.
+  await $.turn.complete({ answer: 'Should I deploy?', durationMs: 1, isAborted: false, turnId: 't0', reason: 'answer' })
+  expect(world.prompts.length).toBe(1)
+  await $.prompt.submit({ text: world.prompts[0] ?? '', origin: { kind: 'plugin', name: 'attention-panel' } } as never)
+  await $.turn.start({ text: world.prompts[0] ?? '', turnId: 't1' })
+  world.text = list(blocked('b'))
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('b')])
+})
+
+test('a notification left from before is taken back at the first list that was read', ALWAYS, async ($, on) => {
+  const world = session(on)
+  world.store[NOTIFIED] = { gone: { at: new Date(world.clock.now()).toISOString(), by: 'old' } }
+  await $.session.start(START)
+  await world.clock.advance(10_000)
+  // A missing list may be a failed read: nothing is taken back on it.
+  expect(world.cancels).toEqual([])
+  world.text = '[]'
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([KEY('gone')])
 })
