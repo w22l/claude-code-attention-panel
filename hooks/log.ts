@@ -57,14 +57,16 @@ export function appendLog($: EngineInterface, root: string, entry: Omit<LogEntry
   })
 }
 
-// Marks the newest delegate or rule entry for this id; owner routes are never marked.
+// Marks the newest delegate or rule entry for this id, and when it was overturned; owner routes are never marked.
 export function markOverturned($: EngineInterface, root: string, id: string): Promise<void> {
   return inTurn(root, async () => {
+    const now = await $.clock.now()
     const log = await readLog($, root)
     for (let i = log.length - 1; i >= 0; i--) {
       const e = log[i]!
       if (e.id === id && (e.route === 'delegate' || e.route === 'rule')) {
         e.overturned = true
+        e.overturnedAt = new Date(now).toISOString()
         await $.store.set(key(root), log)
 
         return
@@ -73,12 +75,14 @@ export function markOverturned($: EngineInterface, root: string, id: string): Pr
   })
 }
 
-// Drops the log, verdicts and lock of every other project whose lock and log were
+// Drops the log, verdicts, lock, opinions and the reminder and digest claims of every other project whose lock and log were
 // last touched more than 30 days before `now`. Settings and personas are never
 // dropped, nor anything of the session's own project, nor a project with no time
 // to go by. Best effort: a key that cannot be read or removed is left.
 export async function forgetStale($: EngineInterface, root: string, now: number): Promise<void> {
   const PREFIXES = ['log:', 'verdicts:', 'lock:', 'opinions:']
+  // Also dropped with a stale project, though they alone give no time to go by.
+  const CLAIMS = ['nudged:', 'digest:']
   const roots = new Set<string>()
   for (const name of await $.store.keys()) {
     const prefix = PREFIXES.find(p => name.startsWith(p))
@@ -92,7 +96,7 @@ export async function forgetStale($: EngineInterface, root: string, now: number)
       const last = (await readLog($, other)).at(-1)
       const times = [typeof lockAt === 'number' ? lockAt : NaN, last === undefined ? NaN : Date.parse(last.at)].filter(t => !Number.isNaN(t))
       if (times.length === 0 || now - Math.max(...times) <= STALE_MS) continue
-      for (const prefix of PREFIXES) await $.store.delete(`${prefix}${other}`)
+      for (const prefix of [...PREFIXES, ...CLAIMS]) await $.store.delete(`${prefix}${other}`)
     } catch {
       // left for the next session
     }

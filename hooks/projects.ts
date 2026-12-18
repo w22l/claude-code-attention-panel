@@ -1,6 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 
-import { ageOf, isOpen, parse } from './format'
+import type { ActionItem } from '../types'
+import { ageOf, clean, isOpen, parseEntries, type Entry } from './format'
 
 // The projects this person has a list in, kept in the store so every session can see
 // the others, and what the pane and the notifications read from them. Everything
@@ -46,7 +47,7 @@ const DEFAULT_AWAY = 10
 // and line or paragraph separator becomes a space, then runs of spaces collapse and the ends are trimmed.
 export const cleanText = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/ {2,}/g, ' ').trim()
 
-const clip = (text: string, max: number): string => {
+export const clip = (text: string, max: number): string => {
   const chars = [...text]
 
   return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : text
@@ -62,10 +63,10 @@ const time = (at: string): number => {
 
 // A path as this mod writes it: absolute and short. A folder may be named anything, so its
 // characters are cleaned where they are drawn, not refused here.
-const isPath = (path: unknown): path is string => typeof path === 'string' && path.startsWith('/') && path.length <= MAX_PATH
+export const isPath = (path: unknown): path is string => typeof path === 'string' && path.startsWith('/') && path.length <= MAX_PATH
 
 // An ISO time as this mod writes it: short, and a date.
-const isTime = (at: unknown): at is string => typeof at === 'string' && at.length <= MAX_AT && !Number.isNaN(Date.parse(at))
+export const isTime = (at: unknown): at is string => typeof at === 'string' && at.length <= MAX_AT && !Number.isNaN(Date.parse(at))
 
 // Within `ms` of now, in either direction: a stored time far in the future is not trusted to stay fresh.
 const isFresh = (at: string, now: number, ms: number): boolean => {
@@ -120,10 +121,10 @@ export async function registerProject($: EngineInterface, root: string, file: st
   })
 }
 
-// What a project's list holds that is still open, or undefined when it cannot be read as a list
+// The entries of a project's list that are items, or undefined when it cannot be read as a list
 // (or does not answer in READ_MS). The read is by range, which rejects a directory or a device
 // and takes at most MAX_LIST + 1 bytes.
-async function openItems($: EngineInterface, file: string): Promise<ReturnType<typeof parse>['items'] | undefined> {
+async function listEntries($: EngineInterface, file: string): Promise<Entry[] | undefined> {
   let timer: { cancel: () => void } | undefined
   const late = new Promise<undefined>(resolve => {
     timer = $.clock.after(READ_MS, () => resolve(undefined))
@@ -131,11 +132,11 @@ async function openItems($: EngineInterface, file: string): Promise<ReturnType<t
   const read = (async () => {
     const text = String(await $.fs.read(file, { length: MAX_LIST + 1 }))
     if (text.length > MAX_LIST) return undefined
-    const { items, skipped } = parse(text)
+    const { entries, skipped } = parseEntries(text)
     // Every entry unusable (or nested out of reach): not a list of ours, not an empty one.
-    if (items.length === 0 && skipped > 0) return undefined
+    if (entries.length === 0 && skipped > 0) return undefined
 
-    return items.filter(isOpen)
+    return entries
   })().catch(() => undefined)
   try {
     return await Promise.race([read, late])
@@ -144,15 +145,31 @@ async function openItems($: EngineInterface, file: string): Promise<ReturnType<t
   }
 }
 
+// What a project's list holds that is still open, or undefined when it cannot be read.
+async function openItems($: EngineInterface, file: string): Promise<ActionItem[] | undefined> {
+  return (await listEntries($, file))?.map(clean).filter(isOpen)
+}
+
+// Every item of a project's list, open or closed, with the time it was answered when that is
+// a string: the newest `max` (items are added at the end), or undefined when it cannot be read.
+export async function allItems($: EngineInterface, file: string, max: number): Promise<ActionItem[] | undefined> {
+  const entries = await listEntries($, file)
+
+  return entries?.slice(-max).map(one => ({ ...clean(one), ...(typeof one.respondedAt === 'string' ? { respondedAt: one.respondedAt } : {}) }))
+}
+
 const nameOf = (root: string): string => {
   const last = root.split('/').filter(part => part !== '').pop() ?? ''
 
   return clip(cleanText(last) || cleanText(root) || '/', MAX_TITLE)
 }
 
+// What may be drawn of a project's root: its last folder's name and its path, cleaned and clipped.
+export const displayOf = (root: string): { name: string; path: string } => ({ name: nameOf(root), path: clip(cleanText(root), MAX_DISPLAY_PATH) })
+
 // One entry per file (the newest, or the current one when it shares the file), the current
 // project first, then newest `at`. `current` is the session's root or its list file.
-function arranged(all: Map<string, ProjectEntry>, current: string): Array<{ root: string; file: string; isCurrent: boolean }> {
+export function arranged(all: Map<string, ProjectEntry>, current: string): Array<{ root: string; file: string; isCurrent: boolean }> {
   const files = new Set([...all].filter(([root, entry]) => root === current || entry.file === current).map(([, entry]) => entry.file))
   const byFile = new Map<string, { root: string; file: string; at: number; isCurrent: boolean }>()
   for (const [root, entry] of all) {
@@ -174,8 +191,8 @@ export async function readProjects($: EngineInterface, current: string): Promise
   const shown = order.slice(0, VIEW_PROJECTS)
   const projects = await Promise.all(
     shown.map(async ({ root, file, isCurrent }): Promise<ProjectView> => {
-      const name = nameOf(root)
-      const base = { root, name, display: { name, path: clip(cleanText(root), MAX_DISPLAY_PATH) }, file, isCurrent }
+      const display = displayOf(root)
+      const base = { root, name: display.name, display, file, isCurrent }
       const items = await openItems($, file)
       if (!items) return { ...base, open: [], moreItems: 0, error: 'unreadable' }
       const open = items.slice(0, VIEW_ITEMS).map((one): ViewItem => {

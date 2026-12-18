@@ -98,6 +98,8 @@ export type LogEntry = {
   // Why a run's outcome was not an answer written to the item.
   why?: string
   overturned?: boolean
+  // When the owner overturned it (ISO time); entries from before 0.9.0 have none.
+  overturnedAt?: string
 }
 // A persona's stored second opinion on an item: valid while `fp` (fingerprint) and `seen` (what the pane shows) still match.
 export type Opinion = { fp: string; seen: string; persona: string; leaning: string; reasons: string; at: string }
