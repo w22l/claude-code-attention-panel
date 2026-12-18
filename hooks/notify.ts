@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { ActionItem } from '../types'
 import { isOpen } from './format'
-import { awayMinutesOf, cleanText, clip, isAway, lastActiveShared, loadNotified, markBatch, markCancelled, nameOf, noteActive, takeNotified } from './projects'
+import { awayMinutesOf, cleanText, clip, isAway, lastActiveShared, loadNotified, markBatch, markCancelled, nameOf, noteActive, takeNotified, unmarkCancelled } from './projects'
 
 // A native notification when a blocked item appears and the owner is away, taken back
 // once the item is answered. Nothing here writes the list or sends Claude a prompt:
@@ -42,7 +42,10 @@ export function notifyText(project: string, title: string, includeTitle: boolean
 }
 
 // Keyed by the list's absolute path, the same for every session and project that reads that list.
-const keyOf = (list: string, id: string): string => `blocked:${list}:${id}`
+// The path and the id are untrusted text (a hand-edited registry, a hand-edited list): cleaned
+// here, the one place a key is made, so sending and taking back always name the same key.
+const keyOf = (list: string, id: string): string => `blocked:${cleanText(list)}:${cleanText(id)}`
+const batchKeyOf = (list: string, at: number): string => `blocked:${cleanText(list)}:batch:${at}`
 
 // What a pass needs of the mod: the project, the list's absolute path, the list as the pane last
 // read it, whether the list file is there (a failed read and a missing file look the same on the
@@ -84,7 +87,8 @@ export function startNotify(): void {
   tried.clear()
   heldSince.clear()
   isOwnerTurnNext = false
-  pass = Promise.resolve()
+  // The chain is kept, not replaced: a pass still under way finishes before the next one starts.
+  pass = pass.catch(() => undefined)
   isPassQueued = false
 }
 
@@ -153,26 +157,34 @@ export function watchActivity(on: Parameters<Register>[0], pane: string): void {
 // An item announced in a batch takes the batch back only once none of the batch is left waiting.
 async function cancelGone($: EngineInterface, list: string, open: Set<string>): Promise<void> {
   const notified = await loadNotified($, list)
-  const batches = new Set<string>()
+  // The ids this pass marked, by batch: a batch take-back that fails unmarks them.
+  const batches = new Map<string, string[]>()
   for (const [id, entry] of notified) {
     if (entry.cancelled || open.has(id)) continue
     if (!(await markCancelled($, list, id))) continue
     if (entry.batch !== undefined) {
-      batches.add(entry.batch)
+      batches.set(entry.batch, [...(batches.get(entry.batch) ?? []), id])
       continue
     }
-    await cancelKey($, keyOf(list, id))
+    if (!(await cancelKey($, keyOf(list, id)))) await unmarkCancelled($, list, id)
   }
   if (batches.size === 0) return
   const after = [...(await loadNotified($, list)).values()]
-  for (const batch of batches) if (!after.some(one => one.batch === batch && !one.cancelled)) await cancelKey($, batch)
+  for (const [batch, ids] of batches) {
+    if (after.some(one => one.batch === batch && !one.cancelled)) continue
+    if (!(await cancelKey($, batch))) for (const id of ids) await unmarkCancelled($, list, id)
+  }
 }
 
-async function cancelKey($: EngineInterface, key: string): Promise<void> {
+// Whether the notification was taken back. One that fails is marked as not taken back again by the
+// caller, so a later pass tries once more; one that worked is never tried again.
+async function cancelKey($: EngineInterface, key: string): Promise<boolean> {
   try {
     await $.ui.cancelNotify(key)
+
+    return true
   } catch {
-    // A cancel that fails leaves the notification up; the entry stays marked.
+    return false
   }
 }
 
@@ -251,7 +263,7 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
   const mine: ActionItem[] = []
   for (const item of fresh) if (await claim($, list, item)) mine.push(item)
   if (mine.length > MAX_SINGLE) {
-    const batch = `blocked:${list}:batch:${now}`
+    const batch = batchKeyOf(list, now)
     const isNoted = await markBatch($, list, mine.map(item => item.id), batch).then(
       () => true,
       () => false,

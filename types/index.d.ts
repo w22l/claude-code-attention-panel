@@ -130,6 +130,8 @@ export type AllProjectsView = {
     isMissing?: true
   }>
   moreProjects: number
+  // The first read of the registry failed: nothing to show yet, and the view says so.
+  isUnread?: true
 } | null
 
 declare module 'claude-code' {

@@ -269,7 +269,8 @@ test('takeNotified is true once per id for two callers sharing a store', async (
 test('takeNotified keeps the newest 200 and survives a hand-edited entry', async () => {
   const fake = at(fakeEngine())
   const old: Record<string, unknown> = {}
-  for (let n = 0; n < 250; n++) old[`id${n}`] = { at: iso(NOW - (n + 1) * 1000), by: 's' }
+  // Taken back, so they may be pruned (an entry still waiting never is).
+  for (let n = 0; n < 250; n++) old[`id${n}`] = { at: iso(NOW - (n + 1) * 1000), by: 's', cancelled: true }
   await fake.store.set('notified:/a', old)
   expect(await takeNotified(fake.engine, '/a', 'fresh')).toBe(true)
   const kept = stored(fake, 'notified:/a') as Record<string, unknown>
@@ -585,4 +586,34 @@ test('H3: a read stuck for over a minute is let go, and a later pass reads afres
   expect(calls).toBe(2)
   expect(fresh?.error).toBeUndefined()
   expect(fresh?.open.map(one => one.title)).toEqual(['Title s'])
+})
+
+// PR #4 review wave.
+
+test('G2: a claim still waiting is never pruned, however many come after it', async () => {
+  const fake = at(fakeEngine())
+  expect(await takeNotified(fake.engine, '/a', 'first')).toBe(true)
+  for (let n = 0; n < 250; n++) {
+    fake.clock.time += 1000
+    expect(await takeNotified(fake.engine, '/a', `id${n}`)).toBe(true)
+  }
+  const kept = stored(fake, 'notified:/a') as Record<string, unknown>
+  expect(kept.first).toBeDefined()
+  // Not notified again, and still taken back.
+  expect(await takeNotified(fake.engine, '/a', 'first')).toBe(false)
+  expect(await markCancelled(fake.engine, '/a', 'first')).toBe(true)
+  // Cancelled entries are what is pruned: down to 200 once they are.
+  for (let n = 0; n < 250; n++) await markCancelled(fake.engine, '/a', `id${n}`)
+  expect(Object.keys(stored(fake, 'notified:/a') as object).length).toBeLessThanOrEqual(200)
+})
+
+test('G2: a hand-edited record cannot grow past 1000 entries', async () => {
+  const fake = at(fakeEngine())
+  const many: Record<string, unknown> = {}
+  for (let n = 0; n < 1500; n++) many[`w${n}`] = { at: iso(NOW - (n + 1) * 1000), by: 's' }
+  await fake.store.set('notified:/a', many)
+  expect(await takeNotified(fake.engine, '/a', 'fresh')).toBe(true)
+  const kept = stored(fake, 'notified:/a') as Record<string, unknown>
+  expect(Object.keys(kept)).toHaveLength(1000)
+  expect(kept.fresh).toBeDefined()
 })

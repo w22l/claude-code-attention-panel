@@ -11,7 +11,7 @@ All projects, and notifications when you are away. 2026-12-18.
 - You are away after `notifyAwayMinutes` (default 10; `0` means always) without activity. Activity is your own prompts and commands, the turns they start, and presses, submitted fields and keyboard moves in the pane, in any session. Prompts from plugins, scripts, delegates, the mod or other sessions do not count. Items already open when a session starts are never notified.
 - Three new options: `notifyBlocked` (on), `notifyAwayMinutes` (10), `notifyIncludeTitle` (on; off hides the item's title, though the heading `Blocked in <folder name>` still shows on a locked screen).
 - Best effort across sessions: two sessions rarely both notify. The registry, the notified record and the activity time sit in the same unguarded store file as the other keys, and a hand-edited registry entry can make the mod read another file as a list (read-only; only kind, title and age are shown).
-- 403 tests in all; every 0.7.0 test still passes.
+- 411 tests in all; every 0.7.0 test still passes.
 
 ## 0.7.0
 

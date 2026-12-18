@@ -348,3 +348,47 @@ test('H2: /attention all answers though checking that the list exists never does
   for (let n = 0; n < 4 && said === undefined; n++) await world.clock.advance(3000)
   expect(said?.text).toBe('All projects opened in the attention pane.')
 })
+
+// PR #4 review wave.
+
+test('G5: a count that fails is tried again on the next refresh', async ($, on) => {
+  const world = world0(on)
+  let isFailing = true
+  world.storeHold = key => (isFailing && key === 'projects' ? Promise.reject(new Error('store unavailable')) : undefined)
+  await $.session.start(START)
+  await world.clock.settle()
+  expect(world.statuses.at(-1)).toBe('2 waiting on you')
+  isFailing = false
+  await world.clock.advance(5000)
+  expect(world.statuses.at(-1)).toBe('2 waiting on you · 1 in other projects')
+})
+
+test('G7: a project list that cannot be read says so, and the next refresh recovers', async ($, on) => {
+  const world = world0(on)
+  await $.session.start(START)
+  await world.clock.settle()
+  let isFailing = true
+  world.storeHold = key => (isFailing && key === 'projects' ? Promise.reject(new Error('store unavailable')) : undefined)
+  const { ui } = await opened($, world)
+  expect(await texts(ui)).toContain('Could not read the project list.')
+  expect(await texts(ui)).not.toContain('No project is registered yet.')
+  isFailing = false
+  await world.clock.advance(5000)
+  expect(await texts(ui)).not.toContain('Could not read the project list.')
+  expect(await texts(ui)).toContain('payments-api')
+  await ui.unmount()
+})
+
+test('G8: a list path that changed is drawn from the new path at the first refresh', async ($, on) => {
+  const world = world0(on)
+  await $.session.start(START)
+  await world.clock.settle()
+  const { ui } = await opened($, world)
+  // Another session wrote an older path for this project.
+  world.store.projects = { ...(world.store.projects as object), '/proj': { file: '/old/list.json', at: iso(NOW - 2 * 60 * MINUTE) } }
+  await world.clock.advance(5000)
+  const all = await texts(ui)
+  expect(all[all.indexOf('proj (this project)') + 1]).toBe('2 waiting')
+  expect((world.store.projects as Record<string, { file: string }>)['/proj']?.file).toBe(FILE)
+  await ui.unmount()
+})

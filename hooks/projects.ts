@@ -41,6 +41,8 @@ const MAX_DISPLAY_PATH = 120
 const READ_MS = 3000
 const MAX_KIND = 20
 const KEEP_NOTIFIED = 200
+// Entries still waiting are never pruned, but a hand-edited record is cut to this many in all.
+const MAX_NOTIFIED = 1000
 // A notification taken back this long ago no longer stops its id from being notified again.
 const REUSE_MS = 86_400_000
 // A list bigger than this is not read: it is no list this mod's tool wrote.
@@ -283,13 +285,18 @@ export async function loadNotified($: EngineInterface, list: string): Promise<Ma
   return kept
 }
 
-// The newest KEEP_NOTIFIED, with `keep` always among them.
+// What is kept of the record, `keep` always among it: every entry not taken back (a notification
+// that may still need taking back, newest first, at most MAX_NOTIFIED in all), then the newest
+// taken-back entries while there is room under KEEP_NOTIFIED.
 function newest(all: Map<string, Notified>, keep: string): Record<string, Notified> {
   const rest = [...all].filter(([id]) => id !== keep).sort((a, b) => time(b[1].at) - time(a[1].at))
   const mine = all.get(keep)
+  const room = mine ? 1 : 0
+  const live = rest.filter(([, one]) => !one.cancelled).slice(0, MAX_NOTIFIED - room)
+  const done = rest.filter(([, one]) => one.cancelled).slice(0, Math.max(0, KEEP_NOTIFIED - room - live.length))
 
   // Object.fromEntries makes own data properties: an id such as `__proto__` is an ordinary key.
-  return Object.fromEntries([...(mine ? [[keep, mine] as const] : []), ...rest.slice(0, mine ? KEEP_NOTIFIED - 1 : KEEP_NOTIFIED)])
+  return Object.fromEntries([...(mine ? [[keep, mine] as const] : []), ...live, ...done])
 }
 
 // Claims the announcement of an item, reads the claim back and says whether it is this
@@ -338,6 +345,19 @@ export async function markCancelled($: EngineInterface, list: string, id: string
     await $.store.set(notifiedKey(list), newest(all, id))
 
     return true
+  })
+}
+
+// A take-back that failed: the entry is marked as not taken back again, so a later pass tries once more.
+export async function unmarkCancelled($: EngineInterface, list: string, id: string): Promise<void> {
+  if (!isPath(list) || id === '' || id.length > MAX_ID) return
+  await serial(async () => {
+    const all = await loadNotified($, list)
+    const one = all.get(id)
+    if (!one?.cancelled) return
+    const { cancelled: _, ...rest } = one
+    all.set(id, rest)
+    await $.store.set(notifiedKey(list), newest(all, id))
   })
 }
 

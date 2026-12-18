@@ -643,3 +643,62 @@ test('H1: a held item is announced once the hold has lasted 10 minutes, even if 
   await world.clock.advance(60_000)
   expect(world.notifies).toHaveLength(1)
 })
+
+// PR #4 review wave.
+
+test('G1: a restart while a pass is under way does not start a second pass beside it', ALWAYS, async ($, on) => {
+  const world = session(on, '[]')
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  let release = () => {}
+  world.notifyHold = new Promise<void>(done => {
+    release = done
+  })
+  world.text = list(blocked('b'))
+  await world.clock.advance(5000)
+  expect(world.notifies).toHaveLength(1)
+  await $.session.start(START)
+  world.text = list(blocked('b'), blocked('c'))
+  await world.clock.advance(5000)
+  await world.clock.advance(5000)
+  // The pass that is sending b still runs: nothing else runs beside it.
+  expect(world.notifies).toHaveLength(1)
+  world.notifyHold = undefined
+  release()
+  await world.clock.settle()
+  await world.clock.advance(5000)
+})
+
+test('G3: a hostile id or list path is cleaned in the key, the same for sending and taking back', { options: { notifyAwayMinutes: 0, file: '/shared/it\u200bems\u0007.json' } }, async ($, on) => {
+  const world = session(on)
+  const path = '/shared/it\u200bems\u0007.json'
+  world.files[path] = '[]'
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.files[path] = list(blocked('b\u202e\u0007x'))
+  await world.clock.advance(5000)
+  const key = world.notifies[0]?.key ?? ''
+  expect(key).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u)
+  expect(key).toBe('blocked:/shared/it ems .json:b x')
+  world.files[path] = list(blocked('b\u202e\u0007x', { done: true }))
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([key])
+})
+
+test('G6: a take-back that fails is tried again on a later pass, and made once', ALWAYS, async ($, on) => {
+  const world = session(on, '[]')
+  await $.session.start(START)
+  world.text = list(blocked('b'))
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('b')])
+  world.isCancelFailing = true
+  world.text = list(blocked('b', { done: true }))
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([])
+  expect((world.store[NOTIFIED] as Record<string, { cancelled?: boolean }>).b?.cancelled).toBeUndefined()
+  world.isCancelFailing = false
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([KEY('b')])
+  await world.clock.advance(30_000)
+  expect(world.cancels).toEqual([KEY('b')])
+})

@@ -52,6 +52,8 @@ export function session(on: On, initial?: string, now?: number) {
     notifies: [] as Array<{ text: string; title?: string; key?: string; store: Record<string, unknown> }>,
     cancels: [] as string[],
     isNotifyFailing: false,
+    // Set, taking a notification back fails (and is not recorded in `cancels`).
+    isCancelFailing: false,
     // Set, a notification waits for it before it is answered, as a slow channel would.
     notifyHold: undefined as Promise<void> | undefined,
     // Set, a store write to a key it says yes to fails.
@@ -127,6 +129,7 @@ export function session(on: On, initial?: string, now?: number) {
     return { value: { isSent: true as const, channel: 'client' as const } }
   })
   on('ui.cancelNotify', (_, e) => {
+    if (world.isCancelFailing) throw new Error('cancel failed')
     world.cancels.push(e.key)
 
     return { value: { isSent: true } }

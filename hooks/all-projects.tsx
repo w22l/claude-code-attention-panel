@@ -51,6 +51,10 @@ export async function refreshAll($: EngineInterface, current: string, file: stri
   try {
     next = await snapshot($, current, file)
   } catch {
+    // Nothing read yet: the view says the list could not be read, not that it is empty. A view
+    // already drawn stays as it was. The next refresh tries again.
+    await update($, allView, now => (now === null || now.projects.length > 0 ? now : { ...now, isUnread: true as const }))
+
     return
   }
   await update($, allView, now => (now === null ? null : next))
@@ -67,7 +71,7 @@ export async function drawAll($: EngineInterface, table: Table) {
   return (
     <Box flexDirection="column">
       <Text bold>All projects</Text>
-      {view.projects.length === 0 && <Text dimColor>No project is registered yet.</Text>}
+      {view.projects.length === 0 && <Text dimColor>{view.isUnread ? 'Could not read the project list.' : 'No project is registered yet.'}</Text>}
       {view.projects.map(project => (
         <Box flexDirection="column" marginTop={1}>
           <Box flexDirection="row" columnGap={2}>

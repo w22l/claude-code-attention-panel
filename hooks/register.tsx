@@ -175,6 +175,8 @@ let known: Set<string> | undefined
 // session's clock) the count was last asked for. Set again at each session start.
 let others = 0
 let othersAt: number | undefined
+// A count under way: another is not started beside it.
+let isCounting = false
 
 // The status line: what waits on the person, what waits in other projects, and the delegation mode when it is on.
 function statusOf(waiting: number): string | undefined {
@@ -203,17 +205,22 @@ async function registerHere($: EngineInterface, file: string): Promise<void> {
 // line again only when the count changed. With no other project registered nothing is
 // read. A count that fails leaves the last one standing.
 async function countElsewhere($: EngineInterface, file: string): Promise<void> {
+  if (isCounting) return
+  isCounting = true
   let next: number
   try {
     const now = await $.clock.now()
     if (othersAt !== undefined && now - othersAt < COUNT_MS) return
-    othersAt = now
     const here = await projectRoot($)
     const mine = await sourceOf($, file)
     const isAlone = [...(await loadProjects($))].every(([key, entry]) => key === here || entry.file === mine)
     next = isAlone ? 0 : await countOthers($, here)
+    // Only a count that worked waits its minute: one that failed is tried on the next refresh.
+    othersAt = now
   } catch {
     return
+  } finally {
+    isCounting = false
   }
   if (next === others) return
   others = next
@@ -223,13 +230,14 @@ async function countElsewhere($: EngineInterface, file: string): Promise<void> {
 // What the projects need of each refresh: the registry kept, the all-projects view read
 // again while it is open (nothing while it is closed), and the count. Never throws.
 async function refreshProjects($: EngineInterface, file: string): Promise<void> {
-  await Promise.all([
-    registerHere($, file),
-    projectRoot($)
+  // The view is read after this session's own registration, so it draws the list path just written.
+  const view = async () => {
+    await registerHere($, file)
+    await projectRoot($)
       .then(async here => refreshAll($, here, await sourceOf($, file)))
-      .catch(() => undefined),
-    countElsewhere($, file).catch(() => undefined),
-  ])
+      .catch(() => undefined)
+  }
+  await Promise.all([view(), countElsewhere($, file).catch(() => undefined)])
 }
 
 function announce($: EngineInterface, state: Board): void {
