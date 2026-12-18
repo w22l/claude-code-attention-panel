@@ -4,7 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { ActionItem, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, ageOf, clean, formatOf, isEntry, isOpen, parse, readAnswer, text } from './format'
 import { markOverturned } from './log'
-import { configureNotify, kickNotify, noteActivity, noteTurn, watchActivity } from './notify'
+import { OWNER_ORIGINS, configureNotify, kickNotify, noteActivity, noteTurn, watchActivity } from './notify'
 import { hash } from './opinion'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
 import { type By, type RouterDeps, changeDelegation, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
@@ -242,11 +242,10 @@ function setupDeps($: EngineInterface, file: string, isTelling: boolean): SetupD
   }
 }
 
-// Where a run of the command came from that is the owner's own: typed at the
-// terminal, or sent from their phone or Slack. A plugin, a peer session, the
+// OWNER_ORIGINS (kept in notify.ts) is where a run of the command came from that is
+// the owner's own: typed at the terminal, or sent from their phone or Slack. A plugin, a peer session, the
 // model's own channels and an SDK host (whose prompt may be built from untrusted
 // text) cannot change the mode.
-const OWNER_ORIGINS = ['composer', 'bridge', 'slack-ping']
 const MODES = ['off', 'partial', 'full'] as const
 const SETTINGS_UNSAVED = 'Delegation settings could not be saved.'
 
@@ -257,7 +256,7 @@ async function refresh($: EngineInterface, file: string): Promise<void> {
     await reload($, file)
   } finally {
     kickRouting()
-    kickNotify($, { root: () => projectRoot($), board: () => read($, board) })
+    kickNotify($, { root: () => projectRoot($), board: () => read($, board), isThere: () => sourceOf($, file).then(source => $.fs.exists(source)) })
   }
 }
 
@@ -890,7 +889,7 @@ export const register: Register = (on, options) => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
-      await noteTurn($)
+      noteTurn($)
       before = openIds(await rawList($, file))
       isCaptureTurn = isCapturePending
       isCapturePending = false
@@ -926,7 +925,7 @@ export const register: Register = (on, options) => {
   // Where the ring goes is recorded, never decided: the move always goes on.
   on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
     try {
-      if (e.origin.kind === 'person') await noteActivity($)
+      if (e.origin.kind === 'person') void noteActivity($)
       const owner = e.element === undefined ? null : ownerOf(e.element, (await read($, board)).items)
       if ((await read($, focused)) !== owner) await update($, focused, () => owner)
     } catch {

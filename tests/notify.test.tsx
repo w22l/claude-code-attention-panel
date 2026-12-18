@@ -343,3 +343,138 @@ test('a notification left from before is taken back at the first list that was r
   await world.clock.advance(5000)
   expect(world.cancels).toEqual([KEY('gone')])
 })
+
+// Fix round 1.
+
+test('a failed first read does not make the items already open new', ALWAYS, async ($, on) => {
+  const world = session(on, list(blocked('old')))
+  world.readFailure = 'EIO: i/o error'
+  await $.session.start(START)
+  await world.clock.advance(10_000)
+  world.readFailure = undefined
+  await world.clock.advance(5000)
+  expect(world.notifies).toEqual([])
+  world.text = list(blocked('old'), blocked('new'))
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('new')])
+})
+
+test('a list that does not exist yet still notifies its first blocked item', ALWAYS, async ($, on) => {
+  const world = session(on)
+  await $.session.start(START)
+  await world.clock.advance(10_000)
+  world.text = list(blocked('b'))
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('b')])
+})
+
+test('a claim the store could not write is tried again', ALWAYS, async ($, on) => {
+  const world = session(on, '[]')
+  await $.session.start(START)
+  world.storeSetFails = key => key === NOTIFIED
+  world.text = list(blocked('b'))
+  await world.clock.advance(5000)
+  expect(world.notifies).toEqual([])
+  world.storeSetFails = undefined
+  await world.clock.advance(5000)
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('b')])
+})
+
+test('a cancel the store could not read is tried again', ALWAYS, async ($, on) => {
+  const world = session(on, list(blocked('b')))
+  world.store[NOTIFIED] = { b: { at: new Date(world.clock.now()).toISOString(), by: 's2' } }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.storeHold = key => (key === NOTIFIED ? Promise.reject(new Error('store read failed')) : undefined)
+  world.text = list(blocked('b', { done: true }))
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([])
+  world.storeHold = undefined
+  await world.clock.advance(5000)
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([KEY('b')])
+})
+
+test("an answered item another session announced is taken back though this one never saw it open", ALWAYS, async ($, on) => {
+  const world = session(on, '[]')
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  // Raised and answered between two reads of this session; the session that announced it has exited.
+  world.store[NOTIFIED] = { b: { at: new Date(world.clock.now()).toISOString(), by: 'gone' } }
+  world.text = list(blocked('b', { response: 'accepted' }))
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([KEY('b')])
+})
+
+test('a notification that never settles holds at most one pass waiting behind it', ALWAYS, async ($, on) => {
+  const world = session(on, '[]')
+  await $.session.start(START)
+  let release = () => {}
+  world.notifyHold = new Promise<void>(done => {
+    release = done
+  })
+  world.text = list(blocked('b'))
+  await world.clock.advance(5000)
+  expect(world.notifies.length).toBe(1)
+  await world.clock.advance(60_000)
+  let reads = 0
+  world.storeHold = key => {
+    if (key === NOTIFIED) reads += 1
+
+    return undefined
+  }
+  release()
+  await world.clock.settle()
+  expect(reads).toBeLessThanOrEqual(1)
+})
+
+test('recording activity never holds up the prompt, the command or the press', async ($, on) => {
+  const world = session(on, list(DECISION))
+  await $.session.start(START)
+  const ui = await $.ui.mount(KEYS)
+  // A store that never answers.
+  world.storeHold = key => (key === 'active' ? new Promise<void>(() => {}) : undefined)
+  await world.clock.advance(2 * MINUTE)
+  expect(String((await $.command.run(ATTENTION)).text)).toContain('1 open item')
+  await $.prompt.submit({ text: 'go on', origin: { kind: 'composer' } } as never)
+  expect(world.prompts).toContain('go on')
+  await $.turn.start({ text: 'go on', turnId: 't1' })
+  await ui.press({ key: 'reply:d' })
+  await moveTo($, 'opinion:d')
+  await ui.unmount()
+})
+
+test('a typed answer sent from the pane is activity', SOON, async ($, on) => {
+  const TEXT: Entry = { id: 't', kind: 'decision', title: 'Base URL', answer: { type: 'text' } }
+  const world = session(on, list(TEXT))
+  await $.session.start(START)
+  const ui = await $.ui.mount(PANE)
+  await world.clock.advance(2 * MINUTE)
+  await ui.input({ key: 'text:t', text: 'https://example.test' })
+  await world.clock.advance(MINUTE)
+  world.text = list(blocked('b'))
+  await world.clock.advance(5000)
+  expect(world.notifies).toEqual([])
+  await world.clock.advance(MINUTE)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('b')])
+  await ui.unmount()
+})
+
+test('a follow-up the person started is activity', SOON, async ($, on) => {
+  const world = session(on, '[]')
+  await $.session.start(START)
+  await world.clock.advance(2 * MINUTE)
+  await $.prompt.submit({ text: 'continue', origin: { kind: 'auto-continuation' } } as never)
+  world.text = list(blocked('b'))
+  await world.clock.advance(5000)
+  expect(world.notifies).toEqual([])
+})
+
+test("the notification is headed with the project's name as the view shows it", ALWAYS, async ($, on) => {
+  const world = session(on, '[]')
+  await $.session.start(START)
+  world.text = list(blocked('b'))
+  await world.clock.advance(5000)
+  expect(world.notifies[0]?.title).toBe('Blocked in proj')
+})

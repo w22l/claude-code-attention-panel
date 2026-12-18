@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { ActionItem } from '../types'
 import { isOpen } from './format'
-import { awayMinutesOf, cleanText, clip, isAway, lastActiveShared, loadNotified, markCancelled, noteActive, takeNotified } from './projects'
+import { awayMinutesOf, cleanText, clip, isAway, lastActiveShared, loadNotified, markCancelled, nameOf, noteActive, takeNotified } from './projects'
 
 // A native notification when a blocked item appears and the owner is away, taken back
 // once the item is answered. Nothing here writes the list or sends Claude a prompt:
@@ -11,8 +11,12 @@ import { awayMinutesOf, cleanText, clip, isAway, lastActiveShared, loadNotified,
 const MAX_TEXT = 120
 const MAX_NAME = 60
 const FIXED = 'An item is blocked and waiting on you.'
-// The origins of a prompt or a command that are the owner's own hand, as the delegation mode reads them.
-const OWNER_ORIGINS = ['composer', 'bridge', 'slack-ping']
+// The origins of a prompt or a command that are the owner's own hand: typed at the terminal, or
+// sent from their phone or Slack. Only these may change the delegation mode.
+export const OWNER_ORIGINS = ['composer', 'bridge', 'slack-ping']
+// What counts as the owner being at the keyboard: their own origins, and a follow-up their own
+// action in the UI started. The mod's, a plugin's, a peer's or a scheduled prompt does not.
+const ACTIVE_ORIGINS = [...OWNER_ORIGINS, 'auto-continuation']
 // This session tells the others it was active at most once a minute (the store keeps the newest).
 const SHARE_MS = 60_000
 
@@ -34,12 +38,12 @@ export function notifyText(project: string, title: string, includeTitle: boolean
 
 const keyOf = (root: string, id: string): string => `blocked:${root}:${id}`
 
-const nameOf = (root: string): string => root.split('/').filter(part => part !== '').pop() ?? root
-
-// What a pass needs of the mod: the project, and the list as the pane last read it.
+// What a pass needs of the mod: the project, the list as the pane last read it, and whether the
+// list file is there (a failed read and a missing file look the same on the board).
 export type NotifyDeps = {
   root: () => Promise<string>
   board: () => Promise<{ items: ActionItem[]; error?: string }>
+  isThere: () => Promise<boolean>
 }
 
 let options: NotifyOptions = notifyOptionsOf({})
@@ -48,14 +52,12 @@ let lastActive: number | undefined
 let sharedAt: number | undefined
 // The ids open at the first list that could be read: never notified by this session.
 let atStart: Set<string> | undefined
-// The ids open and unanswered at the last pass that read the list.
-let waiting = new Set<string>()
-// Whether the announced items have been looked over once against a list that was read.
-let isSwept = false
 // The ids this session has tried to claim: each is tried once.
 const tried = new Set<string>()
-// One pass at a time, so a cancel cannot overtake the notification it takes back.
+// One pass at a time, so a cancel cannot overtake the notification it takes back, and at most
+// one waiting behind it, so a notification that never settles cannot grow the queue.
 let pass: Promise<void> = Promise.resolve()
+let isPassQueued = false
 
 export function configureNotify(given: Record<string, unknown>): void {
   options = notifyOptionsOf(given)
@@ -70,7 +72,7 @@ async function active($: EngineInterface): Promise<void> {
   await noteActive($)
 }
 
-// Never throws: recording activity must not hold up what the person did.
+// Never throws, and is never waited for: recording activity must not hold up what the person did.
 export async function noteActivity($: EngineInterface): Promise<void> {
   try {
     await active($)
@@ -86,10 +88,10 @@ let isOwnerTurnNext = false
 
 // A turn of the main loop started: activity only when the owner's prompt started it. Called by
 // register.tsx's own `turn.start` hook (an event is hooked once without a matcher).
-export async function noteTurn($: EngineInterface): Promise<void> {
+export function noteTurn($: EngineInterface): void {
   if (!isOwnerTurnNext) return
   isOwnerTurnNext = false
-  await noteActivity($)
+  void noteActivity($)
 }
 
 // Activity is a prompt or a command from the owner, a turn their prompt starts, and a press,
@@ -99,23 +101,23 @@ export async function noteTurn($: EngineInterface): Promise<void> {
 // passes the event on.
 export function watchActivity(on: Parameters<Register>[0], pane: string): void {
   on('prompt.submit', async ($, e, next) => {
-    isOwnerTurnNext = OWNER_ORIGINS.includes(e.origin.kind)
-    if (isOwnerTurnNext) await noteActivity($)
+    isOwnerTurnNext = ACTIVE_ORIGINS.includes(e.origin.kind)
+    if (isOwnerTurnNext) void noteActivity($)
 
     return next(e)
   })
   on('command.run', async ($, e, next) => {
-    if (OWNER_ORIGINS.includes(e.origin.kind)) await noteActivity($)
+    if (ACTIVE_ORIGINS.includes(e.origin.kind)) void noteActivity($)
 
     return next(e)
   })
   on('ui.press', { component: 'Pane', requestId: pane }, async ($, e, next) => {
-    await noteActivity($)
+    void noteActivity($)
 
     return next(e)
   })
   on('ui.input', { component: 'Pane', requestId: pane }, async ($, e, next) => {
-    if (e.kind === 'submit') await noteActivity($)
+    if (e.kind === 'submit') void noteActivity($)
 
     return next(e)
   })
@@ -144,19 +146,16 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
   const open = state.items.filter(isOpen)
   const unanswered = new Set(open.filter(item => !item.response).map(item => item.id))
   if (atStart === undefined) {
+    // A list that is there but could not be read says nothing about what was open at the start;
+    // one that does not exist yet starts empty, so its first items can notify.
+    if (state.error === 'missing' && (await deps.isThere().catch(() => true))) return
     atStart = new Set(open.map(item => item.id))
     lastActive ??= now
   }
   // Only a list that was read takes notifications back: a failed read shows as a missing list.
-  if (state.error === undefined) {
-    const isGone = [...waiting].some(id => !unanswered.has(id))
-    waiting = unanswered
-    // Once at the first clean read (a notification left from before this session), then on each change.
-    if (!isSwept || isGone) {
-      isSwept = true
-      await cancelGone($, root, unanswered)
-    }
-  }
+  // Every clean read looks, so a notification another session raised, or one left from before
+  // this session, is taken back too. A store that fails is looked at again on the next read.
+  if (state.error === undefined) await cancelGone($, root, unanswered).catch(() => undefined)
   if (!options.isOn) return
   const fresh = open.filter(item => item.kind === 'blocked' && !item.response && !atStart?.has(item.id) && !tried.has(item.id))
   if (fresh.length === 0) return
@@ -164,9 +163,16 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
   const last = Math.max(lastActive ?? now, shared ?? -Infinity)
   if (!isAway(last, now, options.awayMinutes)) return
   for (const item of fresh) {
-    tried.add(item.id)
     // The claim is in the store, and read back as this session's, before the notification goes.
-    if (!(await takeNotified($, root, item.id))) continue
+    // A claim the store could not take is tried again on the next pass.
+    let isMine: boolean
+    try {
+      isMine = await takeNotified($, root, item.id)
+    } catch {
+      continue
+    }
+    tried.add(item.id)
+    if (!isMine) continue
     const said = notifyText(nameOf(root), item.title, options.includeTitle)
     try {
       await $.ui.notify(said.text, { title: said.title, key: keyOf(root, item.id) })
@@ -178,5 +184,10 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
 
 // Run after every read of the list; never waited for, and never throws.
 export function kickNotify($: EngineInterface, deps: NotifyDeps): void {
-  pass = pass.then(() => step($, deps)).catch(() => undefined)
+  if (isPassQueued) return
+  isPassQueued = true
+  pass = pass.then(async () => {
+    isPassQueued = false
+    await step($, deps).catch(() => undefined)
+  })
 }

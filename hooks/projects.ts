@@ -144,7 +144,7 @@ async function openItems($: EngineInterface, file: string): Promise<ReturnType<t
   }
 }
 
-const nameOf = (root: string): string => {
+export const nameOf = (root: string): string => {
   const last = root.split('/').filter(part => part !== '').pop() ?? ''
 
   return clip(cleanText(last) || cleanText(root) || '/', MAX_TITLE)
