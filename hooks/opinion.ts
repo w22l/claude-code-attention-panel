@@ -1,6 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { Opinion } from '../types'
+import { cleanText } from './projects'
 
 export const OPINION_INSTRUCTION =
   'Give your leaning on the question in item.json as the persona in persona.md. Use only what those two files say. Do not answer it for the owner; say which way you lean and why. Reply with one line of JSON and nothing else: {"leaning": "...", "reasons": "..."}. Keep leaning to a few words and reasons to three sentences.'
@@ -36,7 +37,7 @@ const key = (root: string) => `opinions:${root}`
 // Model output is untrusted: every control character (C0 including newline and tab, DEL, C1,
 // so ESC and BEL too), format character (bidi controls, zero-width, BOM, soft hyphen) and line or
 // paragraph separator becomes a space, then runs of spaces collapse and the ends are trimmed.
-const clean = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/ {2,}/g, ' ').trim()
+const clean = cleanText
 const MAX_PERSONA = 64
 const MAX_HASH = 64
 const MAX_AT = 64

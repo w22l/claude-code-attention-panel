@@ -29,6 +29,20 @@ const at = (fake: ReturnType<typeof fakeEngine>) => {
 
   return fake
 }
+// Wraps fs.read so each path read is recorded, with the options it was given.
+const counted = (fake: ReturnType<typeof fakeEngine>) => {
+  const reads: string[] = []
+  const options: unknown[] = []
+  const read = fake.engine.fs.read.bind(fake.engine.fs) as (path: string, opts?: unknown) => Promise<string>
+  ;(fake.engine.fs as { read: unknown }).read = async (path: string, opts?: unknown) => {
+    reads.push(path)
+    options.push(opts)
+
+    return read(path, opts)
+  }
+
+  return Object.assign(reads, { options })
+}
 const list = (...items: Array<Record<string, unknown>>) => JSON.stringify(items)
 const item = (id: string, extra: Record<string, unknown> = {}) => ({ id, kind: 'decision', title: `Title ${id}`, ...extra })
 
@@ -166,7 +180,9 @@ test('an unreadable, invalid or non-list file shows list unreadable and the othe
   fake.files['/deep/l.json'] = `${'['.repeat(200_000)}${']'.repeat(200_000)}`
   fake.files['/huge/l.json'] = `[${'0,'.repeat(3_000_000)}0]`
   fake.files['/dir/x/y.json'] = '[]'
-  const names = ['ok', 'obj', 'junk', 'deep', 'huge', 'dir', 'missing']
+  fake.files['/allbad/l.json'] = '[1, 2, null]'
+  fake.files['/empty/l.json'] = '[]'
+  const names = ['ok', 'obj', 'junk', 'deep', 'huge', 'dir', 'missing', 'allbad', 'empty']
   const entries: Record<string, unknown> = {}
   names.forEach((n, i) => {
     entries[`/${n}`] = { file: n === 'dir' ? '/dir/x' : `/${n}/l.json`, at: iso(NOW - i * 1000) }
@@ -177,10 +193,12 @@ test('an unreadable, invalid or non-list file shows list unreadable and the othe
     ['ok', undefined],
     ['obj', 'unreadable'],
     ['junk', 'unreadable'],
-    ['deep', undefined],
+    ['deep', 'unreadable'],
     ['huge', 'unreadable'],
     ['dir', 'unreadable'],
     ['missing', 'unreadable'],
+    ['allbad', 'unreadable'],
+    ['empty', undefined],
   ])
   expect(view.projects[0]?.open).toHaveLength(1)
   expect(view.projects[1]?.open).toEqual([])
@@ -194,6 +212,7 @@ test('at most 20 projects and 5 items each are drawn, with the counts of the res
     entries[`/p${n}`] = { file: `/p${n}/l.json`, at: iso(NOW - n * 1000) }
   }
   await fake.store.set('projects', entries)
+  const reads = counted(fake)
   const view = await readProjects(fake.engine, '/p24')
   expect(view.projects).toHaveLength(VIEW_PROJECTS)
   expect(view.moreProjects).toBe(5)
@@ -202,7 +221,8 @@ test('at most 20 projects and 5 items each are drawn, with the counts of the res
   expect(view.projects[0]?.open).toHaveLength(VIEW_ITEMS)
   expect(view.projects[0]?.moreItems).toBe(3)
   // only the drawn projects are read
-  expect(Object.keys(fake.files).length).toBe(25)
+  expect(reads.length).toBe(VIEW_PROJECTS)
+  expect(reads).not.toContain('/p19/l.json')
 })
 
 test('done items are not counted', async () => {
@@ -251,7 +271,6 @@ test('takeNotified keeps the newest 200 and survives a hand-edited entry', async
   const fake = at(fakeEngine())
   const old: Record<string, unknown> = {}
   for (let n = 0; n < 250; n++) old[`id${n}`] = { at: iso(NOW - (n + 1) * 1000), by: 's' }
-  old.__proto__x = 7
   await fake.store.set('notified:/a', old)
   expect(await takeNotified(fake.engine, '/a', 'fresh')).toBe(true)
   const kept = stored(fake, 'notified:/a') as Record<string, unknown>
@@ -260,7 +279,7 @@ test('takeNotified keeps the newest 200 and survives a hand-edited entry', async
   expect(kept.id0).toBeDefined()
   expect(kept.id249).toBeUndefined()
   expect(await takeNotified(fake.engine, '/a', '')).toBe(false)
-  // a store that cannot be read back as this session's claim is not a claim
+  // a store that holds garbage is replaced by a fresh claim
   await fake.store.set('notified:/z', 'garbage')
   expect(await takeNotified(fake.engine, '/z', 'q')).toBe(true)
 })
@@ -341,4 +360,140 @@ test('isAway', () => {
   expect(isAway(9 * m, 5 * m, 0)).toBe(true)
   expect(isAway(9 * m, 5 * m, 10)).toBe(false)
   expect(isAway(0, 90_000, 1.5)).toBe(true)
+})
+
+test('I1: a read that never settles is unreadable after 3 seconds; the others still draw', async () => {
+  const fake = at(fakeEngine())
+  fake.files['/ok/l.json'] = list(item('a'))
+  fake.files['/slow/l.json'] = list(item('b'))
+  await fake.store.set('projects', { '/ok': { file: '/ok/l.json', at: iso(NOW) }, '/slow': { file: '/slow/l.json', at: iso(NOW - 1000) } })
+  const read = fake.engine.fs.read.bind(fake.engine.fs) as (path: string, opts?: unknown) => Promise<string>
+  ;(fake.engine.fs as { read: unknown }).read = (path: string, opts?: unknown) => (path === '/slow/l.json' ? new Promise<string>(() => undefined) : read(path, opts))
+  const pending = readProjects(fake.engine, '/ok')
+  await fake.clock.advance(2999)
+  let isDone = false
+  void pending.then(() => (isDone = true))
+  await fake.clock.advance(0)
+  expect(isDone).toBe(false)
+  await fake.clock.advance(1)
+  const view = await pending
+  expect(view.projects.map(p => [p.name, p.error])).toEqual([['ok', undefined], ['slow', 'unreadable']])
+  // a read that wins cancels its timer
+  expect(fake.clock.timers.every(t => t.isCancelled)).toBe(true)
+})
+
+test('I1: lists are read by range, and an over-size file is unreadable', async () => {
+  const fake = at(fakeEngine())
+  fake.files['/a/l.json'] = list(item('a'))
+  fake.files['/big/l.json'] = `[${' '.repeat(2_000_001)}]`
+  await fake.store.set('projects', { '/a': { file: '/a/l.json', at: iso(NOW) }, '/big': { file: '/big/l.json', at: iso(NOW - 1) } })
+  const reads = counted(fake)
+  const view = await readProjects(fake.engine, '/a')
+  expect(reads.options).toEqual([{ length: 2_000_001 }, { length: 2_000_001 }])
+  expect(view.projects.map(p => p.error)).toEqual([undefined, 'unreadable'])
+})
+
+test('I2: countOthers reads only the projects the view reads', async () => {
+  const fake = at(fakeEngine())
+  const entries: Record<string, unknown> = {}
+  for (let n = 0; n < 25; n++) {
+    fake.files[`/p${n}/l.json`] = list(item('x'))
+    entries[`/p${n}`] = { file: `/p${n}/l.json`, at: iso(NOW - n * 1000) }
+  }
+  await fake.store.set('projects', entries)
+  const reads = counted(fake)
+  expect(await countOthers(fake.engine, '/p0')).toBe(VIEW_PROJECTS - 1)
+  expect(reads).toHaveLength(VIEW_PROJECTS - 1)
+  expect(reads).not.toContain('/p0/l.json')
+  expect(reads).not.toContain('/p24/l.json')
+})
+
+test('M3: two concurrent registrations both land, and a failed write does not wedge the next', async () => {
+  const fake = at(fakeEngine())
+  await Promise.all([registerProject(fake.engine, '/a', '/a/l.json'), registerProject(fake.engine, '/b', '/b/l.json')])
+  expect([...(await loadProjects(fake.engine)).keys()].sort()).toEqual(['/a', '/b'])
+  const set = fake.store.set
+  let isFailing = true
+  fake.store.set = async (key: string, value: unknown) => {
+    if (isFailing) throw new Error('disk full')
+    await set(key, value)
+  }
+  await expect(registerProject(fake.engine, '/c', '/c/l.json')).rejects.toThrow('disk full')
+  isFailing = false
+  await registerProject(fake.engine, '/d', '/d/l.json')
+  expect((await loadProjects(fake.engine)).has('/d')).toBe(true)
+})
+
+test('M3: awayMinutesOf takes plain decimal strings only', () => {
+  expect(awayMinutesOf('5')).toBe(5)
+  expect(awayMinutesOf('2.5')).toBe(2.5)
+  expect(awayMinutesOf('0')).toBe(0)
+  for (const bad of ['0x10', '1e3', ' 5 ', '-1', '', '.5', '5.']) expect(awayMinutesOf(bad)).toBe(10)
+})
+
+test('M4: a claim another session lands before our read-back is not ours', async () => {
+  const store = fakeStore()
+  const one = fakeEngine(undefined, { store, sessionId: 'one' })
+  const set = store.set
+  store.set = async (key: string, value: unknown) => {
+    await set(key, value)
+    if (key === 'notified:/a') store.data.set(key, JSON.stringify({ x: { at: new Date().toISOString(), by: 'two' } }))
+  }
+  expect(await takeNotified(one.engine, '/a', 'x')).toBe(false)
+})
+
+test('M5: the caller own root survives the 50-entry cut, and a far-future at is invalid', async () => {
+  const fake = at(fakeEngine())
+  const entries: Record<string, unknown> = {}
+  for (let n = 0; n < MAX_PROJECTS; n++) entries[`/f${n}`] = { file: `/f${n}/l.json`, at: iso(NOW + 30 * 60_000 + n) }
+  entries['/far'] = { file: '/far/l.json', at: iso(NOW + 2 * 3_600_000) }
+  await fake.store.set('projects', entries)
+  expect((await loadProjects(fake.engine)).has('/far')).toBe(false)
+  await registerProject(fake.engine, '/mine', '/mine/l.json')
+  const all = await loadProjects(fake.engine)
+  expect(all.size).toBe(MAX_PROJECTS)
+  expect(all.has('/mine')).toBe(true)
+})
+
+test('M6: a future shared active time is ignored', async () => {
+  const fake = at(fakeEngine())
+  fake.store.data.set('active', JSON.stringify(iso(NOW + 60_001)))
+  expect(await lastActiveShared(fake.engine)).toBeUndefined()
+  fake.store.data.set('active', JSON.stringify(iso(NOW + 60_000)))
+  expect(await lastActiveShared(fake.engine)).toBe(NOW + 60_000)
+  fake.store.data.set('active', JSON.stringify(iso(NOW + 3_600_000)))
+  await noteActive(fake.engine)
+  expect(await lastActiveShared(fake.engine)).toBe(NOW)
+})
+
+test('M7: a missing or non-string kind draws as other, and a long one is clipped to 20', async () => {
+  const fake = at(fakeEngine())
+  fake.files['/a/l.json'] = list({ id: '1', title: 't1' }, { id: '2', kind: 7, title: 't2' }, { id: '3', kind: 'k'.repeat(40), title: 't3' }, { id: '4', kind: ' \u001b ', title: 't4' })
+  await fake.store.set('projects', { '/a': { file: '/a/l.json', at: iso(NOW) } })
+  const kinds = (await readProjects(fake.engine, '/a')).projects[0]?.open.map(i => i.kind)
+  expect(kinds).toEqual(['other', 'other', `${'k'.repeat(19)}…`, 'other'])
+})
+
+test('M8: ids named __proto__ are ordinary keys', async () => {
+  const fake = at(fakeEngine())
+  fake.store.data.set('notified:/a', '{"__proto__":{"at":"2026-01-01T00:00:00.000Z","by":"s"},"other":{"at":"2026-01-02T00:00:00.000Z","by":"s"}}')
+  expect(await takeNotified(fake.engine, '/a', '__proto__')).toBe(false)
+  expect(await takeNotified(fake.engine, '/a', 'fresh')).toBe(true)
+  expect(Object.keys(JSON.parse(fake.store.data.get('notified:/a') as string) as object).sort()).toEqual(['__proto__', 'fresh', 'other'])
+  expect(({} as Record<string, unknown>).by).toBeUndefined()
+  expect(await takeNotified(fake.engine, '/b', '__proto__')).toBe(true)
+  expect(await markCancelled(fake.engine, '/b', '__proto__')).toBe(true)
+  expect(({} as Record<string, unknown>).cancelled).toBeUndefined()
+})
+
+test('M11: the view carries cleaned, clipped display fields', async () => {
+  const fake = at(fakeEngine())
+  const root = `/home/\u202e${'d'.repeat(200)}/\u001b[2Jproj`
+  fake.files['/a/l.json'] = list(item('1'))
+  await fake.store.set('projects', { [root]: { file: '/a/l.json', at: iso(NOW) } })
+  const p = (await readProjects(fake.engine, '/x')).projects[0]
+  expect(p?.display.name).toBe('[2Jproj')
+  expect(p?.display.path).not.toMatch(/[\u0000-\u001f\u202e]/)
+  expect([...(p?.display.path ?? '')].length).toBeLessThanOrEqual(120)
+  expect(p?.root).toBe(root)
 })

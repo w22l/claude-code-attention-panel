@@ -7,6 +7,7 @@ import { formatOf } from './format'
 import { fingerprint, judge } from './gate'
 import { appendLog, forgetStale } from './log'
 import { editOpinions, hash, loadOpinions } from './opinion'
+import { cleanText } from './projects'
 import { claimLock, DEFAULTS, editSettings, loadPersonas, LOCK_STALE_MS, loadSettings } from './personas'
 
 // What the pane shows of delegation in this session.
@@ -635,7 +636,7 @@ async function pump($: EngineInterface, deps: RouterDeps): Promise<void> {
 }
 
 // Model and error text is untrusted: control and format characters become spaces before a toast.
-const plain = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/ {2,}/g, ' ').trim()
+const plain = cleanText
 
 async function toastOpinionFailure($: EngineInterface, why: string, isOpencodeMissing = false): Promise<void> {
   const text = isOpencodeMissing ? 'opencode was not found.' : `Second opinion failed: ${Array.from(plain(why)).slice(0, TOAST_CLIP).join('')}`

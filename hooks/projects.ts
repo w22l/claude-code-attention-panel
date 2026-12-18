@@ -7,7 +7,17 @@ import { ageOf, isOpen, parse } from './format'
 // here is read-only toward the lists themselves: only the store is written.
 export type ProjectEntry = { file: string; at: string }
 export type ViewItem = { kind: string; title: string; age?: string }
-export type ProjectView = { root: string; name: string; file: string; isCurrent: boolean; open: ViewItem[]; moreItems: number; error?: 'unreadable' }
+// `root` and `file` are the raw keys; draw only `display`, which is cleaned and clipped.
+export type ProjectView = {
+  root: string
+  name: string
+  display: { name: string; path: string }
+  file: string
+  isCurrent: boolean
+  open: ViewItem[]
+  moreItems: number
+  error?: 'unreadable'
+}
 
 export const MAX_PROJECTS = 50
 export const KEEP_DAYS = 90
@@ -22,6 +32,9 @@ const MAX_ID = 200
 const MAX_BY = 200
 const MAX_AT = 64
 const MAX_TITLE = 60
+const MAX_DISPLAY_PATH = 120
+// A list that does not answer in this long is shown as unreadable, so one slow disk cannot hold back the rest.
+const READ_MS = 3000
 const MAX_KIND = 20
 const KEEP_NOTIFIED = 200
 // A list bigger than this is not read: it is no list this mod's tool wrote.
@@ -75,14 +88,14 @@ function serial<T>(job: () => Promise<T>): Promise<T> {
 // The stored registry. A hand edit may have left anything in it: an entry that is not whole is
 // dropped, and the newest MAX_PROJECTS are kept. A Map, so a root such as `__proto__` is no special key.
 export async function loadProjects($: EngineInterface): Promise<Map<string, ProjectEntry>> {
-  const raw: unknown = await $.store.get('projects')
+  const [raw, now] = await Promise.all([$.store.get('projects') as Promise<unknown>, $.clock.now()])
   const kept = new Map<string, ProjectEntry>()
   if (!isObject(raw)) return kept
   const valid: Array<[string, ProjectEntry]> = []
   for (const root in raw) {
     if (!Object.prototype.hasOwnProperty.call(raw, root)) continue
     const entry = raw[root]
-    if (!isPath(root) || !isObject(entry) || !isPath(entry.file) || !isTime(entry.at)) continue
+    if (!isPath(root) || !isObject(entry) || !isPath(entry.file) || !isTime(entry.at) || Date.parse(entry.at) > now + REGISTER_MS) continue
     valid.push([root, { file: entry.file, at: entry.at }])
   }
   valid.sort((a, b) => time(b[1].at) - time(a[1].at))
@@ -100,21 +113,34 @@ export async function registerProject($: EngineInterface, root: string, file: st
     const was = all.get(root)
     if (was && was.file === file && isFresh(was.at, now, REGISTER_MS)) return
     all.set(root, { file, at: new Date(now).toISOString() })
-    const kept = [...all].filter(([key, entry]) => key === root || now - time(entry.at) <= KEEP_DAYS * DAY)
-    kept.sort((a, b) => time(b[1].at) - time(a[1].at))
-    await $.store.set('projects', Object.fromEntries(kept.slice(0, MAX_PROJECTS)))
+    const others = [...all].filter(([key, entry]) => key !== root && now - time(entry.at) <= KEEP_DAYS * DAY)
+    others.sort((a, b) => time(b[1].at) - time(a[1].at))
+    // The caller's own root always stays; Object.fromEntries makes own data properties, so a key such as `__proto__` is safe (isPath refuses it anyway).
+    await $.store.set('projects', Object.fromEntries([[root, all.get(root) as ProjectEntry], ...others.slice(0, MAX_PROJECTS - 1)]))
   })
 }
 
-// What a project's list holds that is still open, or undefined when it cannot be read as a list.
+// What a project's list holds that is still open, or undefined when it cannot be read as a list
+// (or does not answer in READ_MS). The read is by range, which rejects a directory or a device
+// and takes at most MAX_LIST + 1 bytes.
 async function openItems($: EngineInterface, file: string): Promise<ReturnType<typeof parse>['items'] | undefined> {
-  try {
-    const text = String(await $.fs.read(file))
+  let timer: { cancel: () => void } | undefined
+  const late = new Promise<undefined>(resolve => {
+    timer = $.clock.after(READ_MS, () => resolve(undefined))
+  })
+  const read = (async () => {
+    const text = String(await $.fs.read(file, { length: MAX_LIST + 1 }))
     if (text.length > MAX_LIST) return undefined
+    const { items, skipped } = parse(text)
+    // Every entry unusable (or nested out of reach): not a list of ours, not an empty one.
+    if (items.length === 0 && skipped > 0) return undefined
 
-    return parse(text).items.filter(isOpen)
-  } catch {
-    return undefined
+    return items.filter(isOpen)
+  })().catch(() => undefined)
+  try {
+    return await Promise.race([read, late])
+  } finally {
+    timer?.cancel()
   }
 }
 
@@ -148,13 +174,16 @@ export async function readProjects($: EngineInterface, current: string): Promise
   const shown = order.slice(0, VIEW_PROJECTS)
   const projects = await Promise.all(
     shown.map(async ({ root, file, isCurrent }): Promise<ProjectView> => {
-      const base = { root, name: nameOf(root), file, isCurrent }
+      const name = nameOf(root)
+      const base = { root, name, display: { name, path: clip(cleanText(root), MAX_DISPLAY_PATH) }, file, isCurrent }
       const items = await openItems($, file)
       if (!items) return { ...base, open: [], moreItems: 0, error: 'unreadable' }
       const open = items.slice(0, VIEW_ITEMS).map((one): ViewItem => {
         const age = ageOf(one.since, now)
 
-        return { kind: clip(cleanText(String(one.kind)), MAX_KIND), title: clip(cleanText(one.title), MAX_TITLE), ...(age === undefined ? {} : { age }) }
+        const kind = typeof one.kind === 'string' ? cleanText(one.kind) : ''
+
+        return { kind: kind === '' ? 'other' : clip(kind, MAX_KIND), title: clip(cleanText(one.title), MAX_TITLE), ...(age === undefined ? {} : { age }) }
       })
 
       return { ...base, open, moreItems: Math.max(0, items.length - VIEW_ITEMS) }
@@ -167,7 +196,8 @@ export async function readProjects($: EngineInterface, current: string): Promise
 // How many open items the other projects hold; a list that cannot be read counts for none.
 export async function countOthers($: EngineInterface, current: string): Promise<number> {
   const all = await loadProjects($)
-  const others = arranged(all, current).filter(one => !one.isCurrent)
+  // The same projects the view reads, no more.
+  const others = arranged(all, current).slice(0, VIEW_PROJECTS).filter(one => !one.isCurrent)
   const counts = await Promise.all(others.map(async ({ file }) => (await openItems($, file))?.length ?? 0))
 
   return counts.reduce((sum, count) => sum + count, 0)
@@ -197,6 +227,7 @@ function newest(all: Map<string, Notified>, keep: string): Record<string, Notifi
   const rest = [...all].filter(([id]) => id !== keep).sort((a, b) => time(b[1].at) - time(a[1].at))
   const mine = all.get(keep)
 
+  // Object.fromEntries makes own data properties: an id such as `__proto__` is an ordinary key.
   return Object.fromEntries([...(mine ? [[keep, mine] as const] : []), ...rest.slice(0, mine ? KEEP_NOTIFIED - 1 : KEEP_NOTIFIED)])
 }
 
@@ -234,9 +265,11 @@ export async function markCancelled($: EngineInterface, root: string, id: string
 
 // Any session may say it was active; the store keeps the latest, at most one write a minute.
 export async function lastActiveShared($: EngineInterface): Promise<number | undefined> {
-  const raw: unknown = await $.store.get('active')
+  const [raw, now] = await Promise.all([$.store.get('active') as Promise<unknown>, $.clock.now()])
+  // A time beyond a minute from now is not believed: it would hold the person "active" for good.
+  if (!isTime(raw) || Date.parse(raw) > now + MINUTE) return undefined
 
-  return isTime(raw) ? Date.parse(raw) : undefined
+  return Date.parse(raw)
 }
 
 export async function noteActive($: EngineInterface): Promise<void> {
@@ -248,7 +281,7 @@ export async function noteActive($: EngineInterface): Promise<void> {
 
 // The minutes of silence after which the person counts as away: a number of zero or more, else ten.
 export function awayMinutesOf(raw: unknown): number {
-  const value = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw
+  const value = typeof raw === 'string' && /^\d+(\.\d+)?$/.test(raw) ? Number(raw) : raw
 
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : DEFAULT_AWAY
 }
