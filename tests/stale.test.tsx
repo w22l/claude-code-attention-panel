@@ -147,7 +147,7 @@ test('an item answered a moment ago gets no reminder', ALWAYS, async ($, on) => 
 
   world.text = list(item('a', '2026-12-10', { response: 'accepted', title: 'Answered one' }), item('c', '2026-12-12', { title: 'Still open' }))
   await world.clock.advance(5000)
-  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 items have waited more than 2 days: Still open', key: KEY }])
+  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 item has waited more than 2 days: Still open', key: KEY }])
   expect(await pane($, world)).toContain('1 waiting more than 2 days')
 })
 
@@ -198,7 +198,7 @@ test('staleDays sets the threshold', { options: { staleDays: 3, notifyAwayMinute
   const world = session(on, list(item('two', '2026-12-16'), item('three', '2026-12-15', { title: 'Three days' })), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
-  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 items have waited more than 3 days: Three days', key: KEY }])
+  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 item has waited more than 3 days: Three days', key: KEY }])
   const all = await pane($, world)
   expect(all).toContain('⚠ 3d')
   expect(all).toContain('2d')
@@ -210,7 +210,7 @@ test('a staleDays below 1 means 2', { options: { staleDays: 0, notifyAwayMinutes
   const world = session(on, list(item('two', '2026-12-16')), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
-  expect(world.notifies[0]?.text).toBe('1 items have waited more than 2 days: Item two')
+  expect(world.notifies[0]?.text).toBe('1 item has waited more than 2 days: Item two')
 })
 
 test('a throwing notify does not break the pass', ALWAYS, async ($, on) => {
@@ -235,7 +235,7 @@ test('hostile titles are cleaned and clipped to 80', ALWAYS, async ($, on) => {
   await $.session.start(START)
   await world.clock.advance(5000)
   const text = world.notifies[0]?.text ?? ''
-  const prefix = '1 items have waited more than 2 days: '
+  const prefix = '1 item has waited more than 2 days: '
   expect(text.startsWith(prefix)).toBe(true)
   const title = text.slice(prefix.length)
   expect(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)).toBe(false)
@@ -248,7 +248,7 @@ test('a title that cleans to nothing is sent as (untitled)', ALWAYS, async ($, o
   const world = session(on, list(item('a', '2026-12-10', { title: '\u0007​' })), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
-  expect(world.notifies[0]?.text).toBe('1 items have waited more than 2 days: (untitled)')
+  expect(world.notifies[0]?.text).toBe('1 item has waited more than 2 days: (untitled)')
 })
 
 test('no prompt, no list write', ALWAYS, async ($, on) => {
@@ -269,5 +269,33 @@ test('notifyIncludeTitle off: the reminder carries no item text', { options: { n
   const world = session(on, list(item('a', '2026-12-10', { title: 'The secret plan' })), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
-  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 items have waited more than 2 days', key: KEY }])
+  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 item has waited more than 2 days', key: KEY }])
+})
+
+test('one item and one day are said in the singular', { options: { staleDays: 1, notifyAwayMinutes: 0 } }, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-17', { title: 'Yesterday' })), NOW)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.notifies[0]?.text).toBe('1 item has waited more than 1 day: Yesterday')
+  const all = await pane($, world)
+  expect(all).toContain('1 waiting more than 1 day')
+  expect(all.filter(one => one.includes('1 days'))).toEqual([])
+})
+
+test('a take-back the store refuses is tried again at the next pass', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.notifies.length).toBe(1)
+
+  world.storeHold = key => (key === NUDGED ? Promise.reject(new Error('store down')) : undefined)
+  world.text = list(item('a', '2026-12-10', { done: true }))
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([])
+
+  world.storeHold = undefined
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([KEY])
+  await world.clock.advance(30_000)
+  expect(world.cancels).toEqual([KEY])
 })

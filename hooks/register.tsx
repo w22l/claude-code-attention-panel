@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { ActionItem, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
-import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, ageOf, clean, formatOf, isEntry, isOpen, parse, readAnswer, text } from './format'
+import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, ageOf, clean, formatOf, isEntry, isOpen, parse, plural, readAnswer, text } from './format'
 import { markOverturned } from './log'
 import { configureNotify, kickNotify, noteActivity, noteTurn, watchActivity } from './notify'
 import { hash } from './opinion'
@@ -108,8 +108,6 @@ const ownerOf = (key: string, items: ActionItem[]): string | null =>
 
 const groupOf = (item: ActionItem): Group => (KINDS.includes(item.kind) ? item.kind : 'other')
 const today = (): string => new Date().toISOString().slice(0, 10)
-
-const plural = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
 
 // The list belongs to the project the session is in. In a git worktree the
 // session's root is the worktree, so the list is looked up in the main

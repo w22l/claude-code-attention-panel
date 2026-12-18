@@ -75,6 +75,9 @@ export function formatOf(item: ActionItem): Format {
 }
 
 export const isOpen = (item: ActionItem): boolean => !item.done
+
+// A count with its noun, singular for one.
+export const plural = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
 const DAY = 24 * 60 * 60 * 1000
 
 // Whole days since the date an item was raised (its UTC midnight): what its drawn age and

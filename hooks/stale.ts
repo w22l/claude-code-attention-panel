@@ -1,6 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { ActionItem } from '../types'
+import { plural } from './format'
 import { claimDay, localDay, markNudgeCancelled, staleDaysOf, staleItems } from './digest'
 import { type NotifyDeps, isOwnerAway, notifyOptionsOf } from './notify'
 import { cleanText, clip, displayOf } from './projects'
@@ -43,12 +44,13 @@ export const waitingStale = (items: ActionItem[], now: number): ActionItem[] =>
   )
 
 // The dim line above the list, when anything is stale.
-export const staleHeader = (count: number): string | undefined => (count > 0 ? `${count} waiting more than ${options.staleDays} days` : undefined)
+export const staleHeader = (count: number): string | undefined =>
+  count > 0 ? `${count} waiting more than ${plural(options.staleDays, 'day', 'days')}` : undefined
 
 // What the reminder says. The project name and the title are untrusted text: cleaned, then clipped.
 // With `includeTitle` off the text carries no item text, only the count.
-export function nudgeText(root: string, count: number, title: string, staleDays: number, includeTitle = true): { title: string; text: string } {
-  const counted = `${count} items have waited more than ${staleDays} days`
+export function nudgeText(root: string, count: number, title: string, staleDays: number, includeTitle: boolean): { title: string; text: string } {
+  const counted = `${plural(count, 'item has', 'items have')} waited more than ${plural(staleDays, 'day', 'days')}`
   const said = clip(cleanText(title), MAX_TITLE) || UNTITLED
 
   return {
@@ -75,15 +77,15 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
   // Only a list that was read takes the reminder back (a failed read shows as a missing list):
   // at the first such read, for one left from before, and when the last stale item goes.
   if (state.error === undefined) {
-    const was = wasStale
-    wasStale = stale.length > 0
-    if (stale.length === 0 && was !== false && (await markNudgeCancelled($, root))) {
+    if (stale.length === 0 && wasStale !== false && (await markNudgeCancelled($, root))) {
       try {
         await $.ui.cancelNotify(keyOf(root))
       } catch {
         // A cancel that fails leaves the reminder up; the entry stays marked.
       }
     }
+    // Kept only once the take-back went through: a store that refused it is asked again next pass.
+    wasStale = stale.length > 0
   }
   const first = stale[0]
   if (!options.isOn || first === undefined) return
