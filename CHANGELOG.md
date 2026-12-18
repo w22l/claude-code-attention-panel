@@ -9,7 +9,7 @@ Reminders and the digest. 2026-12-19.
 - `/attention digest` shows the last 24 hours of every project the all-projects view shows (this one first; another project with no list is left out): Asked, Answered with the exact counts by you, by each delegate persona and by a rule, Overturned, the delegate's runs and second opinions, and the item waiting longest. At most 5 titles a section, `quiet` for a project with nothing, `list unreadable` for a list that cannot be read. Read-only, and nothing is sent to Claude.
 - The daily digest: from `digestHour` (default 9, local), once a day per list file when the last 24 hours held activity, a toast when you are at this session's keyboard or one notification with the counts only when you are away (active only in another session: nothing yet, and nothing claimed). Claimed in the store (`digest:<list file>`), best effort; quiet days send nothing. A claim dated after today counts as none. `digestDaily` (on) turns it off.
 - The digest draws the item waiting longest on a quiet day too. The decision log records when an answer was overturned (`overturnedAt`). The claims are keyed by list file, like `notified:`, and are not swept.
-- 491 tests in all; every 0.8.0 test still passes.
+- 496 tests in all; every 0.8.0 test still passes.
 
 ## 0.8.0
 

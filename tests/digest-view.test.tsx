@@ -1,7 +1,9 @@
 import { expect, test } from 'claude-code/testing'
 
-import { dailyText } from '../hooks/digest-daily'
+import { listKeyOf } from '../hooks/digest'
+import { configureDaily, dailyText, kickDaily, resetDaily } from '../hooks/digest-daily'
 import { ageOf } from '../hooks/format'
+import { fakeEngine } from './fake-engine'
 import { ATTENTION, FILE, PANE, START, list, session } from './world'
 
 type World = ReturnType<typeof session>
@@ -367,7 +369,7 @@ test('away: one native notification with the counts', { timeoutMs: 20_000 }, asy
   expect(digestToasts(world)).toEqual([])
   const sent = digestNotifies(world)
   expect(sent.map(({ text, title, key }) => ({ text, title, key }))).toEqual([
-    { title: 'Daily digest · proj', text: '1 asked, 3 answered (1 by delegates), 1 overturned', key: CLAIM },
+    { title: 'Daily digest · proj', text: '1 asked, 3 answered (1 by delegates), 1 overturned', key: listKeyOf('digest', FILE) },
   ])
   // Claimed and read back before it went.
   expect(sent[0]?.store[CLAIM]).toEqual({ day: TODAY, by: 's1' })
@@ -603,4 +605,40 @@ test('a digest claim for a later day does not stop today\'s', { options: { notif
   await world.clock.advance(5000)
   expect(digestNotifies(world)).toHaveLength(1)
   expect(world.store[CLAIM]).toEqual({ day: TODAY, by: 's1' })
+})
+
+// P7: a clock that goes backwards allows one check, then the 10-minute throttle holds again.
+test('the daily check after the clock went back: one check, then throttled', async () => {
+  const fake = fakeEngine()
+  configureDaily({ digestHour: 0 })
+  resetDaily()
+  let checks = 0
+  const deps = {
+    root: async () => {
+      checks += 1
+
+      return '/q'
+    },
+    file: async () => '/q/l.json',
+  }
+  const flush = async () => {
+    for (let n = 0; n < 100; n += 1) await Promise.resolve()
+  }
+  const at = async (time: number) => {
+    fake.clock.time = time
+    kickDaily(fake.engine, deps)
+    await flush()
+  }
+  await at(NOW)
+  expect(checks).toBe(1)
+  await at(NOW + 5000)
+  expect(checks).toBe(1)
+  // An hour back: one check now, none again for ten minutes from there.
+  await at(NOW - HOUR)
+  expect(checks).toBe(2)
+  for (const later of [5000, 60_000, 9 * MINUTE]) await at(NOW - HOUR + later)
+  expect(checks).toBe(2)
+  await at(NOW - HOUR + 10 * MINUTE)
+  expect(checks).toBe(3)
+  resetDaily()
 })

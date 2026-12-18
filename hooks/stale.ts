@@ -2,7 +2,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type { ActionItem } from '../types'
 import { plural } from './format'
-import { claimDay, digestHourOf, localDay, markNudgeCancelled, staleDaysOf, staleItems } from './digest'
+import { claimDay, digestHourOf, listKeyOf, localDay, markNudgeCancelled, staleDaysOf, staleItems } from './digest'
 import { type NotifyDeps, isOwnerAway, notifyOptionsOf } from './notify'
 import { cleanText, clip, displayOf } from './projects'
 
@@ -13,8 +13,6 @@ import { cleanText, clip, displayOf } from './projects'
 
 const MAX_TITLE = 80
 const MAX_TEXT = 200
-// A notification key names the list file, cleaned and clipped (as phase 3's keys are cleaned).
-const MAX_KEY = 600
 const UNTITLED = '(untitled)'
 // Drawn before the age of a stale item.
 export const STALE_MARK = '⚠ '
@@ -64,7 +62,7 @@ export function nudgeText(root: string, count: number, title: string, staleDays:
   }
 }
 
-const keyOf = (list: string): string => `stale:${clip(cleanText(list), MAX_KEY)}`
+const keyOf = (list: string): string => listKeyOf('stale', list)
 
 // The local day this session last tried to claim the reminder: tried once a day at most.
 let triedDay: string | undefined
@@ -117,9 +115,17 @@ async function step($: EngineInterface, deps: StaleDeps): Promise<void> {
   // Not before digestHour, local time; the day is not tried until then.
   if (new Date(now).getHours() < options.hour) return
   if (!(await isOwnerAway($))) return
+  // The claim is in the store, and read back as this session's, before the reminder goes. A store
+  // that fails the claim leaves the day untried: the next pass claims again. Once the claim's
+  // outcome is known the day is tried, a notify that throws included: no retry.
+  let isMine: boolean
+  try {
+    isMine = await claimDay($, 'nudged', list, day)
+  } catch {
+    return
+  }
   triedDay = day
-  // The claim is in the store, and read back as this session's, before the reminder goes.
-  if (!(await claimDay($, 'nudged', list, day))) return
+  if (!isMine) return
   const said = nudgeText(root, stale.length, first.title, options.staleDays, options.includeTitle)
   try {
     await $.ui.notify(said.text, { title: said.title, key: keyOf(list) })

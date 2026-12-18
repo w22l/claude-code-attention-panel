@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
-import { DELIVER_EVERY_MS, activityFor, claimDay, claimOf, digestHourOf, localDay } from './digest'
+import { DELIVER_EVERY_MS, activityFor, claimDay, claimOf, digestHourOf, listKeyOf, localDay } from './digest'
 import { isActiveHere, isOwnerAway } from './notify'
 import { cleanText, clip, displayOf } from './projects'
 
@@ -12,8 +12,6 @@ import { cleanText, clip, displayOf } from './projects'
 
 export const READY = 'Daily digest ready: /attention digest'
 const MAX_NAME = 60
-// A notification key names the list file, cleaned and clipped (as phase 3's keys are cleaned).
-const MAX_KEY = 600
 
 export type DailyOptions = { isOn: boolean; hour: number }
 
@@ -62,6 +60,8 @@ async function step($: EngineInterface, deps: DailyDeps): Promise<void> {
   if (new Date(now).getHours() < options.hour) return
   const day = localDay(now)
   if (doneDay === day) return
+  // A clock that went back (now before the last check) allows one check, from which the
+  // throttle counts again: checkedAt becomes now either way.
   if (checkedAt !== undefined && now - checkedAt >= 0 && now - checkedAt < DELIVER_EVERY_MS) return
   checkedAt = now
   const [root, list] = await Promise.all([deps.root(), deps.file()])
@@ -83,7 +83,7 @@ async function step($: EngineInterface, deps: DailyDeps): Promise<void> {
   try {
     if (isAwayNow) {
       const said = dailyText(root, seen)
-      await $.ui.notify(said.text, { title: said.title, key: `digest:${clip(cleanText(list), MAX_KEY)}` })
+      await $.ui.notify(said.text, { title: said.title, key: listKeyOf('digest', list) })
     } else await $.ui.toast(READY)
   } catch {
     // The day stays claimed: a failing channel is not tried again every pass.

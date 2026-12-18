@@ -545,6 +545,7 @@ To answer, use the session in that project.
 
 - Each project shows its folder's name, then its open items: the kind, the title (clipped to 60 characters) and how long it has waited (`today`, `3d`, `2w`). Blocked items come first, then the order of the file. At most 5 items a project, then `+ N more`. Other projects also show their path.
 - At most 20 projects are read; the rest are summarised as `+ N more projects`.
+- The pane does not scroll. With up to 20 projects and up to 5 items each, a short terminal can hide the end of the view, the **Close** button and the bottom line included; a taller terminal or fewer projects shows it all.
 - A list that exists but is not valid, is too big, is a folder, or does not answer within three seconds shows `list unreadable` for that project. The others still draw.
 - A list that does not exist yet is not an error. For the project you are in, the view says `nothing waiting`. Another project whose list does not exist is left out of the view and of the count, and takes none of the 20 places. A disk that never answers is read once, not again every five seconds: later reads wait on that one.
 - While the view is open, the lists are read again every five seconds. Nothing is read for it while it is closed.
@@ -641,6 +642,7 @@ Nothing here is sent to Claude.
 - A project with nothing in the window is drawn as `quiet` beside its name, with only its waiting-longest line under it. A list that exists and cannot be read says `list unreadable`, and shows only what its decision log holds (overturns, delegate runs).
 - The lists are read as the All projects view reads them (by range, three seconds at most each), the decision logs from the mod's store. While the view is open it is read again every five seconds. It is read-only: no buttons on items, nothing written, nothing sent to Claude, no process or model run. **Close** returns you to the list.
 - Only the newest 500 items of a list and the newest 1,000 log entries are looked at.
+- The pane does not scroll. The view lists up to 20 projects with up to 5 titles a section, so a short terminal can hide its end, the **Close** button and the bottom line included; a taller terminal or fewer projects shows it all.
 
 ### Once a day
 

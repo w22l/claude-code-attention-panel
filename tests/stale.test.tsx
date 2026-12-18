@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import type { EngineInterface } from 'claude-code'
 
-import { localDay } from '../hooks/digest'
+import { listKeyOf, localDay } from '../hooks/digest'
 import { configureNotify } from '../hooks/notify'
 import { configureStale, kickStale, startStale } from '../hooks/stale'
 import { fakeEngine } from './fake-engine'
@@ -14,7 +14,7 @@ type Pane = { findAll: (q: Record<string, unknown>) => Promise<Array<{ text?: st
 
 const NOW = Date.parse('2026-12-18T12:00:00Z')
 const MINUTE = 60_000
-const KEY = `stale:${FILE}`
+const KEY = listKeyOf('stale', FILE)
 const NUDGED = `nudged:${FILE}`
 // The daily digest is off here: these tests count the stale reminder alone. The reminder waits
 // for digestHour (local time); 0 lets it go at any hour of the fixed clock, whatever the zone.
@@ -413,4 +413,73 @@ test('a never-settling notify does not grow the chain', async () => {
   // Twenty kicks while the reminder hung: one pass ran after it, not twenty.
   expect(boards - before).toBe(1)
   startStale()
+})
+
+// P1: a list that is not there and a list whose read failed both reach the board as `missing`
+// (register.tsx reload: a failed read is `{ items: [], error: 'missing' }`): neither takes the reminder back.
+test('a deleted list and a failed read take nothing back; a clean read does', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY])
+
+  world.readFailure = 'EIO: i/o error'
+  await world.clock.advance(15_000)
+  expect(world.cancels).toEqual([])
+  world.readFailure = undefined
+  world.text = undefined
+  await world.clock.advance(15_000)
+  expect(world.cancels).toEqual([])
+  expect((world.store[NUDGED] as { cancelled?: boolean }).cancelled).toBeUndefined()
+
+  world.text = '[]'
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([KEY])
+})
+
+// P2: the notification key keeps the whole path in a hash, so long paths that share a prefix do not collide.
+test('notification keys of two long list paths that share a long prefix differ, and stay short', () => {
+  const base = `/${'a'.repeat(700)}`
+  const one = `${base}/one.json`
+  const two = `${base}/two.json`
+  for (const prefix of ['stale', 'digest'] as const) {
+    const a = listKeyOf(prefix, one)
+    const b = listKeyOf(prefix, two)
+    expect(a).not.toBe(b)
+    // The host takes a key of 1 to 64 characters, with no hidden characters or spaces.
+    expect(a).toMatch(new RegExp(`^${prefix}:[0-9a-z]+$`))
+    expect(a.length).toBeLessThanOrEqual(64)
+    expect(listKeyOf(prefix, one)).toBe(a)
+  }
+  // Cleaned: no control or invisible character reaches the key.
+  expect(/[\p{Cc}\p{Cf}]/u.test(listKeyOf('stale', '/x\u0007\u202e/l.json'))).toBe(false)
+})
+
+// P3: a store that fails the claim loses nothing: the reminder is tried again at the next pass.
+test('a claim the store refuses is tried again; a throwing notify is not', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  world.storeSetFails = key => key === NUDGED
+  await $.session.start(START)
+  await world.clock.advance(15_000)
+  expect(world.notifies).toEqual([])
+
+  world.storeSetFails = undefined
+  world.isNotifyFailing = true
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY])
+  await world.clock.advance(30_000)
+  expect(world.notifies.length).toBe(1)
+})
+
+// P2: a list path of a real length still gets its reminder (the host refuses a key over 64 characters).
+const LONG = `/Users/someone/code/${'deeply-nested-folder/'.repeat(5)}project/.claude/action-items.json`
+test('a long list path: the reminder goes, under a key the host accepts, and is taken back', { options: { ...ALWAYS.options, file: LONG } }, async ($, on) => {
+  const world = session(on, undefined, NOW)
+  world.files[LONG] = list(item('a', '2026-12-10'))
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([listKeyOf('stale', LONG)])
+  world.files[LONG] = list(item('a', '2026-12-10', { done: true }))
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([listKeyOf('stale', LONG)])
 })

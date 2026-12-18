@@ -3,6 +3,7 @@ import type { EngineInterface } from 'claude-code'
 import type { ActionItem, LogEntry } from '../types'
 import { ageOf, daysOf, isOpen } from './format'
 import { LOG_LIMIT, readLog } from './log'
+import { hash } from './opinion'
 import { VIEW_PROJECTS, allItems, cleanText, clip, displayOf, isPath, isTime, shownProjects } from './projects'
 
 // Items that have waited too long, and the last day's digest: all read from the list files
@@ -252,6 +253,14 @@ export async function activityFor(
   const w = windowOf(items, log, now)
 
   return { asked: w.asked.length, answered: w.answered.length, byDelegates: w.byDelegates, overturned: w.overturned.length, runs: w.delegate.runs, listReadable: items !== undefined }
+}
+
+// The notification key of a list's reminder (`stale`) or digest (`digest`): the kind and a hash
+// of the whole path, so two long paths that share a prefix never share a key. The host takes a
+// key of 1 to 64 characters with no hidden characters or spaces, so no path text goes in it
+// (a real path would pass 64). One helper for both, so sending and taking back name the same key.
+export function listKeyOf(prefix: 'stale' | 'digest', list: string): string {
+  return `${prefix}:${hash(list)}`
 }
 
 type Claim = { day: string; by: string; cancelled?: true }
