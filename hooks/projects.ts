@@ -225,7 +225,7 @@ type Notified = { at: string; by: string; cancelled?: true }
 const notifiedKey = (root: string) => `notified:${root}`
 
 // Which items were announced, and whether the notification was taken back. Entries not whole are dropped.
-async function loadNotified($: EngineInterface, root: string): Promise<Map<string, Notified>> {
+export async function loadNotified($: EngineInterface, root: string): Promise<Map<string, Notified>> {
   const raw: unknown = await $.store.get(notifiedKey(root))
   const kept = new Map<string, Notified>()
   if (!isObject(raw)) return kept

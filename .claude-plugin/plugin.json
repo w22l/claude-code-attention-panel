@@ -28,6 +28,24 @@
       "title": "Ask Claude automatically when an ask is missed",
       "description": "When Claude's answer asks you for something and the list did not change, send Claude a short prompt to list it. Off: the pane shows a line with a button instead",
       "default": false
+    },
+    "notifyBlocked": {
+      "type": "boolean",
+      "title": "Notify when something is blocked on you",
+      "description": "When an item that blocks Claude is added while you are away, raise one notification through your own notification channel, and take it back once the item is answered",
+      "default": true
+    },
+    "notifyAwayMinutes": {
+      "type": "number",
+      "title": "Minutes before you count as away",
+      "description": "How long without a prompt, a command or a press in the pane, in any session, before a blocked item notifies you. 0 means always",
+      "default": 10
+    },
+    "notifyIncludeTitle": {
+      "type": "boolean",
+      "title": "Show the item's title in the notification",
+      "description": "Off: the notification says only that an item is blocked and waiting on you, so nothing of the item shows on a locked screen",
+      "default": true
     }
   },
   "author": {
