@@ -140,12 +140,27 @@ test('asked days in a zone west and east of UTC', () => {
   // 07:30 UTC on the 19th: 23:30 on the 18th in Los Angeles (480 minutes behind), 15:30 on the 19th in Taipei
   const t = Date.UTC(2026, 11, 19, 7, 30)
   expect(askedDays(t, 480)).toEqual(['2026-12-18', '2026-12-17', '2026-12-19'])
-  expect(askedDays(t, -480)).toEqual(['2026-12-19', '2026-12-18', '2026-12-19'])
+  expect(askedDays(t, -480)).toEqual(['2026-12-19', '2026-12-18'])
   // across a month and a year
-  expect(askedDays(Date.UTC(2027, 0, 1, 2), 0)).toEqual(['2027-01-01', '2026-12-31', '2027-01-01'])
+  expect(askedDays(Date.UTC(2027, 0, 1, 2), 0)).toEqual(['2027-01-01', '2026-12-31'])
   expect(askedDays(Date.UTC(2027, 0, 1, 2), 300)).toEqual(['2026-12-31', '2026-12-30', '2027-01-01'])
   // the default is this process's zone, as localDay
   expect(askedDays(NOW).slice(0, 2)).toEqual([localDay(NOW), yesterdayLocal()])
+})
+
+test('A1: asked east of UTC early in the local day keeps an item asked within 24 hours', async () => {
+  // 02:00 on the 18th in UTC+8 is 18:00 UTC on the 17th: an item asked 22 hours earlier (20:00 UTC on the 16th) carries since 2026-12-16
+  const t = Date.UTC(2026, 11, 17, 18)
+  expect(utcDate(t - 22 * HOUR)).toBe('2026-12-16')
+  expect(askedDays(t, -480)).toContain('2026-12-16')
+  expect(askedDays(t, -480)).toEqual(['2026-12-18', '2026-12-17', '2026-12-16'])
+  // and through the digest in this process's zone: an item asked 22 hours ago, by the UTC date the tool writes, is asked
+  const early = new Date(2026, 11, 18, 2).getTime()
+  const fake = at(fakeEngine(), early)
+  fake.files['/a/l.json'] = list(item('recent', { since: utcDate(early - 22 * HOUR) }))
+  await fake.store.set('projects', { '/a': { file: '/a/l.json', at: iso(early) } })
+  expect((await buildDigest(fake.engine, '/a', early)).projects[0]?.asked).toEqual(['Title recent'])
+  expect((await activityFor(fake.engine, '/a', '/a/l.json', early)).asked).toBe(1)
 })
 
 test('asked: the edges of the day cut', async () => {
@@ -157,10 +172,10 @@ test('asked: the edges of the day cut', async () => {
   const asked = (await buildDigest(fake.engine, '/a', late)).projects[0]?.asked ?? []
   expect(asked).toContain('Title utcnow')
   if (utcDate(late) !== localDay(late + DAY)) expect(asked).not.toContain('Title tomorrow')
-  // just after local midnight: the day before yesterday is out, yesterday is in
+  // just after local midnight: three days back is out in every zone (local and UTC dates are both within two), yesterday is in
   const early = new Date(2026, 11, 18, 0, 0, 1).getTime()
   const two = at(fakeEngine(), early)
-  two.files['/a/l.json'] = list(item('dby', { since: '2026-12-16' }), item('yday', { since: '2026-12-17' }), item('today', { since: '2026-12-18' }))
+  two.files['/a/l.json'] = list(item('dby', { since: '2026-12-15' }), item('yday', { since: '2026-12-17' }), item('today', { since: '2026-12-18' }))
   await two.store.set('projects', { '/a': { file: '/a/l.json', at: iso(early) } })
   expect((await buildDigest(two.engine, '/a', early)).projects[0]?.asked).toEqual(['Title yday', 'Title today'])
   expect((await activityFor(two.engine, '/a', '/a/l.json', early)).asked).toBe(2)
@@ -226,7 +241,9 @@ test('delegate counts by outcome and comments asked for', async () => {
       { outcome: 'answered' },
       { outcome: 'escalated' },
       { outcome: 'failed' },
-      { outcome: 'invalid' },
+      { outcome: 'invalid', durationMs: 900 },
+      // logged before any run (the question changed while it waited): no duration, not a run
+      { outcome: 'invalid', why: 'question changed' },
       { outcome: 'timeout' },
       // the run never began here: another session ran it
       { outcome: 'stopped' },
@@ -397,7 +414,8 @@ test('claimDay is true once per day for two sessions sharing a store and false t
   expect(await claimDay(two.engine, 'nudged', '/b', '2026-12-18')).toBe(true)
   expect(JSON.parse(store.data.get('nudged:/a') as string)).toEqual({ day: '2026-12-18', by: 'one' })
   expect(JSON.parse(store.data.get('digest:/a') as string)).toEqual({ day: '2026-12-18', by: 'two' })
-  // racing claims: one winner
+  // racing claims: one winner. These engines share one process, so the in-process serial chain decides;
+  // across processes the claim is written and read back, which is best effort (no lock spans the store).
   const both = await Promise.all([claimDay(one.engine, 'digest', '/c', '2026-12-18'), claimDay(two.engine, 'digest', '/c', '2026-12-18')])
   expect(both.filter(Boolean)).toHaveLength(1)
   const many = await Promise.all(Array.from({ length: 6 }, (_, n) => claimDay(n % 2 ? one.engine : two.engine, 'nudged', '/d', '2026-12-18')))
@@ -442,6 +460,7 @@ test('markNudgeCancelled is true once', async () => {
   const two = fakeEngine(undefined, { store, sessionId: 'two' })
   expect(await markNudgeCancelled(one.engine, '/a')).toBe(false)
   await claimDay(one.engine, 'nudged', '/a', '2026-12-18')
+  // one winner by the in-process serial chain; across processes, best effort
   const both = await Promise.all([markNudgeCancelled(one.engine, '/a'), markNudgeCancelled(two.engine, '/a')])
   expect(both.filter(Boolean)).toHaveLength(1)
   expect(await markNudgeCancelled(two.engine, '/a')).toBe(false)
@@ -462,22 +481,51 @@ test('markOverturned stores overturnedAt', async () => {
 })
 
 test('forgetStale removes nudged: and digest: keys of stale projects only', async () => {
-  const fake = fakeEngine()
-  const now = await fake.engine.clock.now()
-  const old = new Date(now - 31 * DAY).toISOString()
-  const recent = new Date(now - 2 * DAY).toISOString()
+  const fake = at(fakeEngine())
+  const old = iso(NOW - 31 * DAY)
+  const recent = iso(NOW - 2 * DAY)
+  const oldDay = utcDate(NOW - 40 * DAY)
   await fake.store.set('log:/old', [{ at: old, id: 'a', title: 't', route: 'owner' }])
-  await fake.store.set('nudged:/old', { day: '2026-01-01', by: 's' })
-  await fake.store.set('digest:/old', { day: '2026-01-01', by: 's' })
+  await fake.store.set('nudged:/old', { day: oldDay, by: 's' })
+  await fake.store.set('digest:/old', { day: oldDay, by: 's' })
   await fake.store.set('log:/fresh', [{ at: recent, id: 'b', title: 't', route: 'owner' }])
-  await fake.store.set('nudged:/fresh', { day: '2026-01-01', by: 's' })
-  await fake.store.set('digest:/fresh', { day: '2026-01-01', by: 's' })
+  await fake.store.set('nudged:/fresh', { day: oldDay, by: 's' })
+  await fake.store.set('digest:/fresh', { day: oldDay, by: 's' })
   await fake.store.set('log:/here', [{ at: old, id: 'c', title: 't', route: 'owner' }])
-  await fake.store.set('digest:/here', { day: '2026-01-01', by: 's' })
-  // only claims: no time to go by, so left
-  await fake.store.set('nudged:/orphan', { day: '2026-01-01', by: 's' })
-  await forgetStale(fake.engine, '/here', now)
-  expect([...fake.store.data.keys()].sort()).toEqual(['digest:/fresh', 'digest:/here', 'log:/fresh', 'log:/here', 'nudged:/fresh', 'nudged:/orphan'])
+  await fake.store.set('digest:/here', { day: oldDay, by: 's' })
+  await forgetStale(fake.engine, '/here', NOW)
+  expect([...fake.store.data.keys()].sort()).toEqual(['digest:/fresh', 'digest:/here', 'log:/fresh', 'log:/here', 'nudged:/fresh'])
+})
+
+test('A2: forgetStale sweeps the claims of a delegation-off project once they are old and it left the registry', async () => {
+  const fake = at(fakeEngine())
+  const oldDay = utcDate(NOW - 40 * DAY)
+  const newDay = utcDate(NOW - DAY)
+  // delegation off: claims only, no log, lock, verdicts or opinions
+  await fake.store.set('nudged:/gone', { day: oldDay, by: 's' })
+  await fake.store.set('digest:/gone', { day: oldDay, by: 's' })
+  await fake.store.set('nudged:/recent', { day: newDay, by: 's' })
+  await fake.store.set('digest:/recent', { day: oldDay, by: 's' })
+  await fake.store.set('digest:/here', { day: oldDay, by: 's' })
+  // still in the registry (seen within its 90 days): its claims stay, however old
+  await fake.store.set('nudged:/listed', { day: oldDay, by: 's' })
+  await fake.store.set('projects', { '/listed': { file: '/listed/l.json', at: iso(NOW - 60 * DAY) } })
+  // old claims, but a newer log: the claims stay
+  await fake.store.set('nudged:/logged', { day: oldDay, by: 's' })
+  await fake.store.set('log:/logged', [{ at: iso(NOW - 2 * DAY), id: 'b', title: 't', route: 'owner' }])
+  // a junk claim gives no time to go by
+  await fake.store.set('nudged:/junk', 'garbage')
+  await forgetStale(fake.engine, '/here', NOW)
+  expect([...fake.store.data.keys()].sort()).toEqual([
+    'digest:/here',
+    'digest:/recent',
+    'log:/logged',
+    'nudged:/junk',
+    'nudged:/listed',
+    'nudged:/logged',
+    'nudged:/recent',
+    'projects',
+  ])
 })
 
 test('no prompt, no list write', async () => {

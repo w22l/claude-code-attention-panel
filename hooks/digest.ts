@@ -48,13 +48,17 @@ const dayIn = (now: number, offset: number): string => new Date(now - offset * 6
 // The local calendar date of a moment, `YYYY-MM-DD`: what the once-a-day claims are keyed by.
 export const localDay = (now: number): string => dayIn(now, new Date(now).getTimezoneOffset())
 
-// The dates a date-only `since` may carry to count as asked: today's and yesterday's local date
-// (yesterday by the calendar, so a day of 23 or 25 hours is still one day), and today's UTC date,
-// which is what the tool writes (west of UTC, late in the day, that is the local tomorrow).
+// The dates a date-only `since` may carry to count as asked, each once: today's and yesterday's
+// local date (yesterday by the calendar, so a day of 23 or 25 hours is still one day), and today's
+// and yesterday's UTC date, which is what the tool writes: west of UTC late in the day today's UTC
+// date is the local tomorrow, and east of UTC early in the day an item asked within 24 hours may
+// carry the UTC date before the local yesterday.
 export function askedDays(now: number, offset: number = new Date(now).getTimezoneOffset()): string[] {
   const today = dayIn(now, offset)
+  const before = (day: string): string => new Date(Date.parse(`${day}T00:00:00Z`) - DAY).toISOString().slice(0, 10)
+  const utcToday = dayIn(now, 0)
 
-  return [today, new Date(Date.parse(`${today}T00:00:00Z`) - DAY).toISOString().slice(0, 10), new Date(now).toISOString().slice(0, 10)]
+  return [...new Set([today, before(today), utcToday, before(utcToday)])]
 }
 
 // Stale: open, and waited at least `staleDays` whole days by the arithmetic of the age the
@@ -136,7 +140,9 @@ function windowOf(items: ActionItem[] | undefined, log: LogEntry[], now: number)
     if (e.route === 'opinion') delegate.comments += 1
     // A run: a delegate route with an outcome. `stopped` is not one: it is logged before any run
     // begins, when another session holds the lock (route.ts runJob), and that session logs the run.
+    // Nor is an `invalid` with no duration: the question changed before the run began.
     if (e.route !== 'delegate' || e.outcome === undefined || e.outcome === 'stopped') continue
+    if (e.outcome === 'invalid' && typeof e.durationMs !== 'number') continue
     delegate.runs += 1
     if (e.outcome === 'escalated') delegate.escalated += 1
     else if (e.outcome === 'failed' || e.outcome === 'invalid') delegate.failed += 1

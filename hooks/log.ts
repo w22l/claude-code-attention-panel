@@ -1,6 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { LogEntry } from '../types'
+import { loadProjects } from './projects'
 
 export const LOG_LIMIT = 1000
 // The store is shared by every project: each one's log is also kept under this many characters of JSON.
@@ -75,28 +76,47 @@ export function markOverturned($: EngineInterface, root: string, id: string): Pr
   })
 }
 
-// Drops the log, verdicts, lock, opinions and the reminder and digest claims of every other project whose lock and log were
-// last touched more than 30 days before `now`. Settings and personas are never
-// dropped, nor anything of the session's own project, nor a project with no time
-// to go by. Best effort: a key that cannot be read or removed is left.
+// Drops the log, verdicts, lock and opinions of every other project whose lock and log were
+// last touched more than 30 days before `now`. Its reminder and digest claims (`nudged:`,
+// `digest:`) go when the newest of its lock, log and claimed days is that old and it is no
+// longer in the project registry (which drops a project unseen for 90 days), so a project
+// with delegation off, which has only claims, is swept too. Settings and personas are never
+// dropped, nor anything of the session's own project, nor a project with no time to go by.
+// Best effort: a key that cannot be read or removed is left.
 export async function forgetStale($: EngineInterface, root: string, now: number): Promise<void> {
   const PREFIXES = ['log:', 'verdicts:', 'lock:', 'opinions:']
-  // Also dropped with a stale project, though they alone give no time to go by.
   const CLAIMS = ['nudged:', 'digest:']
   const roots = new Set<string>()
   for (const name of await $.store.keys()) {
-    const prefix = PREFIXES.find(p => name.startsWith(p))
+    const prefix = [...PREFIXES, ...CLAIMS].find(p => name.startsWith(p))
     if (prefix !== undefined) roots.add(name.slice(prefix.length))
   }
   roots.delete(root)
+  if (roots.size === 0) return
+  let registered: Set<string> | undefined
+  try {
+    registered = new Set((await loadProjects($)).keys())
+  } catch {
+    // without the registry no claim is dropped
+  }
+  const isOld = (times: number[]): boolean => times.length > 0 && now - Math.max(...times) > STALE_MS
   for (const other of roots) {
     try {
       const lock: unknown = await $.store.get(`lock:${other}`)
       const lockAt = typeof lock === 'object' && lock !== null ? (lock as { at?: unknown }).at : undefined
       const last = (await readLog($, other)).at(-1)
       const times = [typeof lockAt === 'number' ? lockAt : NaN, last === undefined ? NaN : Date.parse(last.at)].filter(t => !Number.isNaN(t))
-      if (times.length === 0 || now - Math.max(...times) <= STALE_MS) continue
-      for (const prefix of [...PREFIXES, ...CLAIMS]) await $.store.delete(`${prefix}${other}`)
+      if (isOld(times)) for (const prefix of PREFIXES) await $.store.delete(`${prefix}${other}`)
+      if (registered === undefined || registered.has(other)) continue
+      const claimed: number[] = []
+      for (const prefix of CLAIMS) {
+        const claim: unknown = await $.store.get(`${prefix}${other}`)
+        const day = typeof claim === 'object' && claim !== null ? (claim as { day?: unknown }).day : undefined
+        // A claimed day lasts to its end.
+        const t = typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day) ? Date.parse(`${day}T00:00:00Z`) + 24 * 60 * 60 * 1000 : NaN
+        if (!Number.isNaN(t)) claimed.push(t)
+      }
+      if (isOld([...times, ...claimed])) for (const prefix of CLAIMS) await $.store.delete(`${prefix}${other}`)
     } catch {
       // left for the next session
     }
