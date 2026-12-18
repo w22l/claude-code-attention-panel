@@ -2,7 +2,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type { ActionItem } from '../types'
 import { claimDay, localDay, markNudgeCancelled, staleDaysOf, staleItems } from './digest'
-import { type NotifyDeps, isOwnerAway } from './notify'
+import { type NotifyDeps, isOwnerAway, notifyOptionsOf } from './notify'
 import { cleanText, clip, displayOf } from './projects'
 
 // Items that have waited too long: marked in the pane, counted above the list, and, when the
@@ -16,11 +16,14 @@ const UNTITLED = '(untitled)'
 // Drawn before the age of a stale item.
 export const STALE_MARK = '⚠ '
 
-export type StaleOptions = { isOn: boolean; staleDays: number }
+// `includeTitle` is phase 3's `notifyIncludeTitle`, read by its own parser: off, no item text
+// goes into any notification.
+export type StaleOptions = { isOn: boolean; staleDays: number; includeTitle: boolean }
 
 export const staleOptionsOf = (options: Record<string, unknown>): StaleOptions => ({
   isOn: options.nudgeStale !== false,
   staleDays: staleDaysOf(options.staleDays),
+  includeTitle: notifyOptionsOf(options).includeTitle,
 })
 
 let options: StaleOptions = staleOptionsOf({})
@@ -43,12 +46,14 @@ export const waitingStale = (items: ActionItem[], now: number): ActionItem[] =>
 export const staleHeader = (count: number): string | undefined => (count > 0 ? `${count} waiting more than ${options.staleDays} days` : undefined)
 
 // What the reminder says. The project name and the title are untrusted text: cleaned, then clipped.
-export function nudgeText(root: string, count: number, title: string, staleDays: number): { title: string; text: string } {
+// With `includeTitle` off the text carries no item text, only the count.
+export function nudgeText(root: string, count: number, title: string, staleDays: number, includeTitle = true): { title: string; text: string } {
+  const counted = `${count} items have waited more than ${staleDays} days`
   const said = clip(cleanText(title), MAX_TITLE) || UNTITLED
 
   return {
     title: clip(`Waiting on you in ${displayOf(root).name}`, MAX_TEXT),
-    text: clip(`${count} items have waited more than ${staleDays} days: ${said}`, MAX_TEXT),
+    text: clip(includeTitle ? `${counted}: ${said}` : counted, MAX_TEXT),
   }
 }
 
@@ -88,7 +93,7 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
   triedDay = day
   // The claim is in the store, and read back as this session's, before the reminder goes.
   if (!(await claimDay($, 'nudged', root, day))) return
-  const said = nudgeText(root, stale.length, first.title, options.staleDays)
+  const said = nudgeText(root, stale.length, first.title, options.staleDays, options.includeTitle)
   try {
     await $.ui.notify(said.text, { title: said.title, key: keyOf(root) })
   } catch {

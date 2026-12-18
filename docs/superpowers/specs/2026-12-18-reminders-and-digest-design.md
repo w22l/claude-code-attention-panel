@@ -45,6 +45,7 @@ An open item is **stale** when its age is at least `staleDays` (option; default 
 - Pane: the age shown on an item already reads `today`, `2d`; a stale item's age is drawn with a leading `⚠ `. A dim line above the list, `N waiting more than <staleDays> days`, shows when N > 0. Plain text, no colour rule.
 - Reminder: on the routine refresh, when the owner is **away** (phase 3) and the project has at least one stale open item and no reminder has been raised for it today, raise `$.ui.notify` with title `Waiting on you in <project>` and text `<N> items have waited more than <staleDays> days: <first stale title, cleaned, clipped to 80>`. The claim is recorded first in store key `nudged:${root}` (`{ day, by, cancelled? }`, `day` the local calendar date `YYYY-MM-DD`), read back, and only if it still names this session does the session notify (best effort across processes, as in phase 3). At most one per project per local day. The notification key is `stale:<root>`. When no stale items remain and the entry is not `cancelled`, any session that sees it calls `cancelNotify` for that key and marks the entry `cancelled`, once.
 - Options: `nudgeStale` (boolean, default true), `staleDays` (default 2; invalid or below 1 means 2).
+- Phase 3's `notifyIncludeTitle` applies: when it is off, the reminder text is only `<N> items have waited more than <staleDays> days`, with no item title.
 
 ### The digest (4.3)
 

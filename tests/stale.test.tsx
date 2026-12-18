@@ -264,3 +264,10 @@ test('no prompt, no list write', ALWAYS, async ($, on) => {
   expect(world.writes).toEqual([])
   expect(text).toContain('Item a')
 })
+
+test('notifyIncludeTitle off: the reminder carries no item text', { options: { notifyIncludeTitle: false, notifyAwayMinutes: 0 } }, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10', { title: 'The secret plan' })), NOW)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 items have waited more than 2 days', key: KEY }])
+})
