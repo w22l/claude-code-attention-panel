@@ -116,6 +116,23 @@ export type DelegationView = {
 }
 // The guided setup's step and what the owner has entered so far; null when setup is closed.
 export type SetupView = { step: 1 | 2 | 3 | 4 | 5 | 6; draft: Record<string, string> } | null
+// The all-projects view as drawn: names, paths and items already cleaned and clipped, never a
+// raw root or file. Null while the view is closed.
+export type AllProjectsView = {
+  projects: Array<{
+    name: string
+    path: string
+    isCurrent: boolean
+    open: Array<{ kind: string; title: string; age?: string }>
+    moreItems: number
+    isUnreadable?: true
+    // This project's own list, not made yet.
+    isMissing?: true
+  }>
+  moreProjects: number
+  // The first read of the registry failed: nothing to show yet, and the view says so.
+  isUnread?: true
+} | null
 
 declare module 'claude-code' {
   interface PluginState {
@@ -126,6 +143,8 @@ declare module 'claude-code' {
       setup: Shaped<SetupView>
       // Whether the pane shows the decision log in place of the list.
       logView: Shaped<boolean>
+      // The all-projects view, while it is open.
+      allProjects: Shaped<AllProjectsView>
       // The item whose control holds the keyboard ring, if any.
       focused: Shaped<string | null>
     }

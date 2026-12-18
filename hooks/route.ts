@@ -7,6 +7,7 @@ import { formatOf } from './format'
 import { fingerprint, judge } from './gate'
 import { appendLog, forgetStale } from './log'
 import { editOpinions, hash, loadOpinions } from './opinion'
+import { cleanText } from './projects'
 import { claimLock, DEFAULTS, editSettings, loadPersonas, LOCK_STALE_MS, loadSettings } from './personas'
 
 // What the pane shows of delegation in this session.
@@ -635,7 +636,7 @@ async function pump($: EngineInterface, deps: RouterDeps): Promise<void> {
 }
 
 // Model and error text is untrusted: control and format characters become spaces before a toast.
-const plain = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/ {2,}/g, ' ').trim()
+const plain = cleanText
 
 async function toastOpinionFailure($: EngineInterface, why: string, isOpencodeMissing = false): Promise<void> {
   const text = isOpencodeMissing ? 'opencode was not found.' : `Second opinion failed: ${Array.from(plain(why)).slice(0, TOAST_CLIP).join('')}`
@@ -861,6 +862,20 @@ export function startRouting($: EngineInterface, deps: RouterDeps): void {
       await route($, deps).catch(() => undefined)
     })
   }
+}
+
+// Whether an open item is the owner's to be told of now. With delegation off, always. With it on,
+// only once the router is done with it: kept for the owner (a stored owner verdict for its
+// wording, from this session or another), or never the router's to judge (open when delegation
+// started, or made the owner's). An item not judged yet, or waiting for the delegate, is not.
+// Read only: it changes nothing the router keeps.
+export async function isOwnersNow($: EngineInterface, root: string, item: ActionItem): Promise<boolean> {
+  const settings = await loadSettings($, root)
+  if (settings.mode === 'off') return true
+  if (settings.backlog.includes(item.id) || settings.ownerOnly.includes(item.id)) return true
+  const one = (await loadVerdicts($, root))[item.id]
+
+  return one !== undefined && one.fp === fingerprint(item) && one.verdict.route === 'owner'
 }
 
 // Before the session starts nothing is routed.

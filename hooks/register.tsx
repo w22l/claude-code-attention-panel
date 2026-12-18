@@ -1,12 +1,15 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ActionItem, AnswerSpec, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
-import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, formatOf, isEntry, readAnswer, text } from './format'
+import type { ActionItem, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
+import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, ageOf, clean, formatOf, isEntry, isOpen, parse, readAnswer, text } from './format'
 import { markOverturned } from './log'
+import { OWNER_ORIGINS, configureNotify, kickNotify, noteActivity, noteTurn, startNotify, watchActivity } from './notify'
 import { hash } from './opinion'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
-import { type By, type RouterDeps, changeDelegation, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
+import { type By, type RouterDeps, changeDelegation, isOwnersNow, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
+import { closeAll, drawAll, openAll, refreshAll } from './all-projects'
+import { countOthers, isMissing, loadProjects, registerProject } from './projects'
 import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
 
 const PANE = 'attention'
@@ -16,6 +19,8 @@ const ADD_TOOL = 'attention_add'
 const RESOLVE_TOOL = 'attention_resolve'
 // How long, in milliseconds, the session's start waits for the first read of the list.
 const START_WAIT = 1000
+// The other projects' open items are counted at most this often, in milliseconds.
+const COUNT_MS = 60_000
 type Kind = ActionItem['kind']
 type Group = Kind | 'other'
 const KINDS: Kind[] = ['blocked', 'decision', 'sign-off', 'review']
@@ -101,23 +106,7 @@ const ownerOf = (key: string, items: ActionItem[]): string | null =>
   )?.id ?? null
 
 const groupOf = (item: ActionItem): Group => (KINDS.includes(item.kind) ? item.kind : 'other')
-const isOpen = (item: ActionItem): boolean => !item.done
 const today = (): string => new Date().toISOString().slice(0, 10)
-const DAY = 24 * 60 * 60 * 1000
-
-// How long an item has waited, from the date it was raised: today, then days,
-// then whole weeks from the fourteenth day. Nothing when the date is missing,
-// cannot be read, or is still to come.
-function ageOf(since: unknown, now: number): string | undefined {
-  if (typeof since !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(since)) return undefined
-  const raised = Date.parse(`${since.slice(0, 10)}T00:00:00Z`)
-  if (Number.isNaN(raised)) return undefined
-  const days = Math.floor((now - raised) / DAY)
-  if (days < 0) return undefined
-  if (days === 0) return 'today'
-
-  return days < 14 ? `${days}d` : `${Math.floor(days / 7)}w`
-}
 
 const plural = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
 
@@ -155,48 +144,6 @@ async function rawList($: EngineInterface, file: string): Promise<string | undef
   }
 }
 
-// An item as the pane draws it. The file may be edited by hand, so every field
-// the pane reads is taken only when it is of the type the pane expects: a
-// number where a sentence should be is left out, not drawn. The file itself is
-// never rewritten from this: a write starts from the entries as they are.
-function clean(one: Entry): ActionItem {
-  const str = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
-  const picked = (key: string): object => (str(one[key]) === undefined ? {} : { [key]: one[key] })
-  const responses = ['accepted', 'rejected', 'answered']
-  const hasSelected = Array.isArray(one.selected) && one.selected.every(label => typeof label === 'string')
-
-  return {
-    id: String(one.id),
-    kind: one.kind as Kind,
-    title: String(one.title),
-    ...picked('detail'),
-    ...picked('path'),
-    ...picked('since'),
-    ...picked('recommendation'),
-    ...picked('note'),
-    ...(one.done ? { done: true } : {}),
-    ...(one.answer === undefined || one.answer === null ? {} : { answer: one.answer as AnswerSpec }),
-    ...(responses.includes(one.response as string) ? { response: one.response as ActionItem['response'] } : {}),
-    ...(hasSelected ? { selected: one.selected as string[] } : {}),
-    ...picked('answeredBy'),
-    ...picked('reasoning'),
-  }
-}
-
-// An entry is an item when it has an id and a title to show. Anything else in
-// the array is counted, so the pane can say that something was left out.
-function parse(text: string): { items: ActionItem[]; skipped: number } {
-  const parsed: unknown = JSON.parse(text)
-  if (!Array.isArray(parsed)) throw new Error('not an array')
-  const items = parsed
-    .filter(
-      (one): one is Entry => isEntry(one) && typeof one.id === 'string' && one.id !== '' && typeof one.title === 'string' && one.title !== '',
-    )
-    .map(clean)
-
-  return { items, skipped: parsed.length - items.length }
-}
-
 // Every change to the list file is read-modify-write of the whole array, so the
 // writers (the two tools and a press on Accept or Reject) take turns: a second
 // one starts only when the first has written, and reads what it wrote.
@@ -224,13 +171,73 @@ function openIds(text: string | undefined): Set<string> {
 // over on a reload, when the first read fills it without a toast.
 let known: Set<string> | undefined
 
-// The status line: what waits on the person, and the delegation mode when it is on.
+// The open items of the other registered projects, as last counted, and when (by the
+// session's clock) the count was last asked for. Set again at each session start.
+let others = 0
+let othersAt: number | undefined
+// A count under way: another is not started beside it.
+let isCounting = false
+
+// The status line: what waits on the person, what waits in other projects, and the delegation mode when it is on.
 function statusOf(waiting: number): string | undefined {
   const mode = shownMode()
-  const delegating = mode === 'off' ? '' : `delegation ${mode}`
-  if (waiting === 0) return delegating || undefined
+  const parts = [waiting > 0 ? `${waiting} waiting on you` : '', others > 0 ? `${others} in other projects` : '', mode === 'off' ? '' : `delegation ${mode}`]
 
-  return `${waiting} waiting on you${delegating && ` · ${delegating}`}`
+  return parts.filter(part => part !== '').join(' · ') || undefined
+}
+
+// This session's project in the shared registry, under the root the rest of the mod uses and
+// the absolute path of the list it reads. Said at the start and on every refresh: the
+// registry itself is written at most once an hour. A store that fails changes nothing here.
+async function registerHere($: EngineInterface, file: string): Promise<void> {
+  try {
+    const source = await sourceOf($, file)
+    // A project is registered once its list exists: until then it has nothing to show elsewhere.
+    // Bounded: a disk that never answers counts as the list being there (the view then shows it unreadable).
+    if (await isMissing($, source)) return
+    await registerProject($, await projectRoot($), source)
+  } catch {
+    // the next refresh says it again
+  }
+}
+
+// Counts the open items of the other projects, at most once a minute, and says the status
+// line again only when the count changed. With no other project registered nothing is
+// read. A count that fails leaves the last one standing.
+async function countElsewhere($: EngineInterface, file: string): Promise<void> {
+  if (isCounting) return
+  isCounting = true
+  let next: number
+  try {
+    const now = await $.clock.now()
+    if (othersAt !== undefined && now - othersAt < COUNT_MS) return
+    const here = await projectRoot($)
+    const mine = await sourceOf($, file)
+    const isAlone = [...(await loadProjects($))].every(([key, entry]) => key === here || entry.file === mine)
+    next = isAlone ? 0 : await countOthers($, here)
+    // Only a count that worked waits its minute: one that failed is tried on the next refresh.
+    othersAt = now
+  } catch {
+    return
+  } finally {
+    isCounting = false
+  }
+  if (next === others) return
+  others = next
+  $.ui.status(statusOf((await read($, board)).items.filter(isOpen).length))
+}
+
+// What the projects need of each refresh: the registry kept, the all-projects view read
+// again while it is open (nothing while it is closed), and the count. Never throws.
+async function refreshProjects($: EngineInterface, file: string): Promise<void> {
+  // The view is read after this session's own registration, so it draws the list path just written.
+  const view = async () => {
+    await registerHere($, file)
+    await projectRoot($)
+      .then(async here => refreshAll($, here, await sourceOf($, file)))
+      .catch(() => undefined)
+  }
+  await Promise.all([view(), countElsewhere($, file).catch(() => undefined)])
 }
 
 function announce($: EngineInterface, state: Board): void {
@@ -299,11 +306,10 @@ function setupDeps($: EngineInterface, file: string, isTelling: boolean): SetupD
   }
 }
 
-// Where a run of the command came from that is the owner's own: typed at the
-// terminal, or sent from their phone or Slack. A plugin, a peer session, the
+// OWNER_ORIGINS (kept in notify.ts) is where a run of the command came from that is
+// the owner's own: typed at the terminal, or sent from their phone or Slack. A plugin, a peer session, the
 // model's own channels and an SDK host (whose prompt may be built from untrusted
 // text) cannot change the mode.
-const OWNER_ORIGINS = ['composer', 'bridge', 'slack-ping']
 const MODES = ['off', 'partial', 'full'] as const
 const SETTINGS_UNSAVED = 'Delegation settings could not be saved.'
 
@@ -314,6 +320,13 @@ async function refresh($: EngineInterface, file: string): Promise<void> {
     await reload($, file)
   } finally {
     kickRouting()
+    kickNotify($, {
+      root: () => projectRoot($),
+      file: () => sourceOf($, file),
+      board: () => read($, board),
+      isThere: () => sourceOf($, file).then(source => $.fs.exists(source)),
+      isOwners: item => projectRoot($).then(here => isOwnersNow($, here, item)),
+    })
   }
 }
 
@@ -831,6 +844,8 @@ export const register: Register = (on, options) => {
   const isTelling = options.tellClaude !== false
   const isInstructing = options.instructClaude !== false
   const isAutoCapturing = options.autoCapture === true
+  configureNotify(options)
+  watchActivity(on, PANE)
 
   // The open items when the turn began, and whether this turn is the mod's own
   // capture request (which must never raise another). The request is marked
@@ -894,6 +909,9 @@ export const register: Register = (on, options) => {
     // before any routing pass can judge them. Nothing here is waited for.
     startRouting($, routerDeps($, file, isTelling))
     startSetup($)
+    startNotify()
+    others = 0
+    othersAt = undefined
     // The start waits for the first read, but not for long: a slow disk or a
     // slow git must not hold the session up. The pane and the timer wait for
     // the read itself.
@@ -904,10 +922,16 @@ export const register: Register = (on, options) => {
         void $.clock.after(START_WAIT, () => done())
       }),
     ])
+    // The project is registered, then counted, on its own: the start does not wait for the store.
+    void registerHere($, file).then(() => countElsewhere($, file)).catch(() => undefined)
     tick?.cancel()
     tick = $.clock.every(5000, async () => {
       await loaded
-      await refresh($, file)
+      try {
+        await refresh($, file)
+      } finally {
+        await refreshProjects($, file)
+      }
     })
     void $.ui.open({ id: PANE, title: TITLE })
 
@@ -944,6 +968,7 @@ export const register: Register = (on, options) => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      noteTurn($)
       before = openIds(await rawList($, file))
       isCaptureTurn = isCapturePending
       isCapturePending = false
@@ -979,6 +1004,7 @@ export const register: Register = (on, options) => {
   // Where the ring goes is recorded, never decided: the move always goes on.
   on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
     try {
+      if (e.origin.kind === 'person') void noteActivity($)
       const owner = e.element === undefined ? null : ownerOf(e.element, (await read($, board)).items)
       if ((await read($, focused)) !== owner) await update($, focused, () => owner)
     } catch {
@@ -1002,15 +1028,26 @@ export const register: Register = (on, options) => {
         return { text: SETTINGS_UNSAVED }
       }
     }
+    if (verb === 'all') {
+      await closeViews($)
+      // Registered first, so this project is among those read even on a session's first minute.
+      await registerHere($, file)
+      await openAll($, await projectRoot($), await sourceOf($, file))
+      await $.ui.open({ id: PANE, title: TITLE })
+
+      return { text: 'All projects opened in the attention pane.' }
+    }
     if (verb === 'log' || verb === 'setup') {
+      await closeAll($)
       if (verb === 'log') await openLog($)
       else await openSetup($, await projectRoot($))
       await $.ui.open({ id: PANE, title: TITLE })
 
       return { text: verb === 'log' ? 'Decision log opened in the attention pane.' : 'Setup opened in the attention pane.' }
     }
-    if (verb !== '') return { text: 'Use /attention, /attention mode off|partial|full, /attention log or /attention setup.' }
+    if (verb !== '') return { text: 'Use /attention, /attention all, /attention mode off|partial|full, /attention log or /attention setup.' }
     await closeViews($)
+    await closeAll($)
     await refresh($, file)
     // The pane takes the keyboard (a request: the surface grants it when the prompt is idle),
     // and the ring starts on the first open item.
@@ -1044,6 +1081,9 @@ export const register: Register = (on, options) => {
     // Setup or the log, when one is open, stands in place of the list.
     const view = await drawViews($, table, e.surface, setupDeps($, file, isTelling))
     if (view !== undefined) return view
+    // The all-projects view, when it is open, likewise.
+    const elsewhere = await drawAll($, table)
+    if (elsewhere !== undefined) return elsewhere
     const now = await $.clock.now()
     const state = await read($, board)
     const begun = await read($, drafts)
