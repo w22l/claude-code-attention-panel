@@ -52,6 +52,10 @@ export function session(on: On, initial?: string, now?: number) {
     notifies: [] as Array<{ text: string; title?: string; key?: string; store: Record<string, unknown> }>,
     cancels: [] as string[],
     isNotifyFailing: false,
+    // Set, a notification waits for it before it is answered, as a slow channel would.
+    notifyHold: undefined as Promise<void> | undefined,
+    // Set, a store write to a key it says yes to fails.
+    storeSetFails: undefined as undefined | ((key: string) => boolean),
     // How often git was run, and switches that make the file fail.
     runs: 0,
     isUnreadable: false,
@@ -113,8 +117,9 @@ export function session(on: On, initial?: string, now?: number) {
 
     return { value: undefined }
   })
-  on('ui.notify', (_, e) => {
+  on('ui.notify', async (_, e) => {
     world.notifies.push({ text: e.text, title: e.title, key: e.key, store: JSON.parse(JSON.stringify(world.store)) as Record<string, unknown> })
+    if (world.notifyHold !== undefined) await world.notifyHold
     if (world.isNotifyFailing) throw new Error('notify failed')
 
     return { value: { isSent: true as const, channel: 'client' as const } }
@@ -189,6 +194,7 @@ export function session(on: On, initial?: string, now?: number) {
     return { value }
   })
   on('store.set', (_, e) => {
+    if (world.storeSetFails?.(e.key)) throw new Error('store write failed')
     world.store[e.key] = e.value
 
     return { value: undefined }

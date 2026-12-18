@@ -114,6 +114,8 @@ Options (plugin `userConfig`): `notifyBlocked` (boolean, default true), `notifyA
 - Items open when a session starts are never notified by that session, and are not recorded; a session that starts later does the same.
 - Any session can cancel a notification; the key is deterministic.
 - Typing into a pane field is not counted as activity; a focus move or press in the pane is.
+- Activity counts only the owner's own origins: a prompt or command from `composer`, `bridge`, `slack-ping` or `auto-continuation`, and a main-loop turn only when such a prompt started it. A prompt from the mod itself (capture request, delegate answer), another plugin, a peer, a task notification or a `/loop` is not the owner at the keyboard; counting it would keep them "active" exactly while Claude works on without them.
+- A deleted list file does not take notifications back until the next clean read: a failed read and a missing file look the same on the board. A failed first read does not set the items open at the start (a list that does not exist yet starts empty).
 - `notifyAwayMinutes`: `0` means always away (useful for testing), an invalid or negative value means 10.
 
 ## Left to the builder
