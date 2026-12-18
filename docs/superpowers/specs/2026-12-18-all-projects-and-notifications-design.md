@@ -46,7 +46,7 @@ For "away": **last activity** (any prompt submitted, a command, a turn started, 
 
 ### The registry (3.1, 3.2)
 
-Store key `projects`: `{ [root]: { file, at } }`, with `root` and `file` absolute paths (≤ 500 characters each) and `at` an ISO time. A session writes its own entry at session start and again whenever the stored `at` is more than one hour old (never more often, to keep store writes few). At most 50 entries; adding past 50 drops the one with the oldest `at`. A project not seen for 90 days is dropped when any session writes. Loading validates every field and drops junk. Writes go through one serialised writer (the pattern of `editVerdicts`).
+Store key `projects`: `{ [root]: { file, at } }`, with `root` and `file` absolute paths (≤ 500 characters each) and `at` an ISO time. A session writes its own entry at session start and again whenever the stored `at` is more than one hour old or its `file` differs from the one stored (never more often, to keep store writes few). The key is the project root the rest of the mod uses (the main checkout when the session is in a git worktree). When the view reads, entries that share one `file` are shown once (the newest `at`), and the current project is the entry whose `root` or `file` equals this session's. At most 50 entries; adding past 50 drops the one with the oldest `at`. A project not seen for 90 days is dropped when any session writes. Loading validates every field and drops junk. Writes go through one serialised writer (the pattern of `editVerdicts`).
 
 ### The view (3.2)
 
@@ -74,15 +74,15 @@ The status line gains ` · N in other projects` when N > 0. N is cached: recompu
 
 ### Away and notifications (3.3)
 
-Activity is recorded in memory as `lastActive` (a time): on `prompt.submit`, `turn.start`, `command.run`, and on a press, answer or focus move in the pane. The owner is **away** when `now - lastActive` is at least `notifyAwayMinutes` (default 10).
+Activity is recorded on `prompt.submit`, `turn.start`, `command.run`, and on a press, answer or focus move in the pane. It is kept in memory (`lastActive`) and also shared: any session writes the time to store key `active` when the stored value is more than a minute old, so activity in one session counts for all of them (an owner busy in project X is not away from project Y). The owner is **away** when `now` minus the newer of the two times is at least `notifyAwayMinutes` (default 10; `0` means always away; a value that is not a number, or is negative, means 10).
 
-When the routine refresh (every 5 seconds) finds an open item of kind `blocked` that was not open when the session started and has not been notified, and the owner is away: take a store entry `notified:${root}` (`{ [id]: ISO }`, newest 200 kept), write the id into it first and only then notify, so two sessions racing cannot both notify (a session that finds the id already there does nothing). The notification:
+When the routine refresh (every 5 seconds) finds an open item of kind `blocked` that was not open when the session started and has not been notified, and the owner is away: claim the id in store key `notified:${root}` (`{ [id]: { at, by, cancelled? } }`, newest 200 kept): if the id is there, do nothing; else write `{ at, by: <this session's id> }`, read the entry back, and notify only if it still names this session. The store has no compare-and-set across processes, so this is best effort: two sessions racing in the same instant very rarely both notify, and the worst case is a duplicate notification, never a missed one. The notification:
 
 - title: `Blocked in <project name>`
 - text: the item's title cleaned and clipped to 120 characters, or, with `notifyIncludeTitle` off, `An item is blocked and waiting on you.`
 - key: `blocked:<root>:<id>`
 
-When that item is answered, closed or removed, the session that sent it calls `$.ui.cancelNotify(key)` at the next refresh (best effort). A notify that throws is swallowed; the id stays recorded (no retry storm).
+When an item with a `notified` entry is seen answered, closed or removed by any session of the project, that session calls `$.ui.cancelNotify(key)` (the key is `blocked:<root>:<id>`, the same for every session) and marks the entry `cancelled`, once (best effort; the entry stays so the item is never notified twice). A session that starts later treats items already open as known and never notifies for them, and does not record them. A notify that throws is swallowed; the id stays recorded (no retry storm).
 
 Options (plugin `userConfig`): `notifyBlocked` (boolean, default true), `notifyAwayMinutes` (default 10; a number if the engine supports a number option, else a string parsed as a positive integer), `notifyIncludeTitle` (boolean, default true). With `notifyBlocked` off nothing is notified.
 
@@ -106,6 +106,15 @@ Options (plugin `userConfig`): `notifyBlocked` (boolean, default true), `notifyA
 - **3.1** This design is committed, and a builder check has read it.
 - **3.2** With two projects registered, `/attention all` in either lists both projects' open items with counts, the current project first. A project whose list is missing or invalid shows `list unreadable` and does not affect the rest. Nothing is written to any list file, no prompt is sent, and no model or process is run to draw it. At most 20 projects and 5 items each are read and drawn. The status line shows the other-projects count. The registry is bounded at 50 entries and validated on load. Verified by tests and by a live check with two scratch projects.
 - **3.3** A `blocked` item added while the owner is away raises exactly one notification, even with two sessions on the project; none while the owner is active; none for other kinds; none for items already open at session start; the notification is taken back when the item is answered; the text is cleaned; `notifyBlocked` off silences it; a failing notify does not break the pass. Verified by tests (the notify calls are recorded) and, as far as the engine allows, by a live check.
+
+## Settled from the builder check (Claude's calls)
+
+- The once-per-item guarantee is best effort across processes (claim, read back, notify only if the claim is ours). The store has no atomic primitive.
+- Activity is shared across sessions (a throttled `active` time in the store), so an owner busy in one project is not "away" in another.
+- Items open when a session starts are never notified by that session, and are not recorded; a session that starts later does the same.
+- Any session can cancel a notification; the key is deterministic.
+- Typing into a pane field is not counted as activity; a focus move or press in the pane is.
+- `notifyAwayMinutes`: `0` means always away (useful for testing), an invalid or negative value means 10.
 
 ## Left to the builder
 
