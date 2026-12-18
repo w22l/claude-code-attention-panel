@@ -334,7 +334,7 @@ async function refresh($: EngineInterface, file: string): Promise<void> {
       isThere: () => sourceOf($, file).then(source => $.fs.exists(source)),
       isOwners: item => projectRoot($).then(here => isOwnersNow($, here, item)),
     })
-    kickStale($, { root: () => projectRoot($), board: () => read($, board) })
+    kickStale($, { root: () => projectRoot($), file: () => sourceOf($, file), board: () => read($, board) })
   }
 }
 

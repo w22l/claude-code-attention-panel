@@ -258,9 +258,17 @@ type Claim = { day: string; by: string; cancelled?: true }
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 
+// A real calendar date `YYYY-MM-DD`: the pattern, and a day that exists (not 2026-99-99 or 2026-02-30).
+function isValidDay(day: string): boolean {
+  if (!DATE.test(day)) return false
+  const t = Date.parse(`${day}T00:00:00Z`)
+
+  return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 10) === day
+}
+
 // A stored claim as read from the store, or undefined when there is none or a hand edit left it not whole.
 export function claimOf(raw: unknown): Claim | undefined {
-  if (!isObject(raw) || typeof raw.day !== 'string' || !DATE.test(raw.day) || typeof raw.by !== 'string' || raw.by.length > MAX_BY) return undefined
+  if (!isObject(raw) || typeof raw.day !== 'string' || !isValidDay(raw.day) || typeof raw.by !== 'string' || raw.by.length > MAX_BY) return undefined
 
   return { day: raw.day, by: raw.by, ...(raw.cancelled === true ? { cancelled: true as const } : {}) }
 }
@@ -280,17 +288,19 @@ function serial<T>(job: () => Promise<T>): Promise<T> {
   return run
 }
 
-// Claims today's reminder (`nudged`) or digest (`digest`) of a project: written, read back,
-// and true only when the stored claim names this session. Once a day (or a later day) is
-// claimed, it is not claimed again, by this session after a restart or by another.
-export async function claimDay($: EngineInterface, key: 'nudged' | 'digest', root: string, day: string): Promise<boolean> {
-  if ((key !== 'nudged' && key !== 'digest') || !isPath(root) || !DATE.test(day)) return false
+// Claims today's reminder (`nudged`) or digest (`digest`) of a list file: written, read back,
+// and true only when the stored claim names this session. Keyed by the list's absolute path, as
+// phase 3's `notified:` is, so projects that share one list share one claim. Once a day is
+// claimed, it is not claimed again, by this session after a restart or by another. A claim for
+// a later day (a hand edit, a clock that once ran ahead) is no claim: it would silence every day until then.
+export async function claimDay($: EngineInterface, key: 'nudged' | 'digest', list: string, day: string): Promise<boolean> {
+  if ((key !== 'nudged' && key !== 'digest') || !isPath(list) || !isValidDay(day)) return false
   const by = String(await $.session.id()).slice(0, MAX_BY)
-  const name = `${key}:${root}`
+  const name = `${key}:${list}`
 
   return serial(async () => {
     const was = await loadClaim($, name)
-    if (was !== undefined && was.day >= day) return false
+    if (was !== undefined && was.day === day) return false
     await $.store.set(name, { day, by })
     const back = await loadClaim($, name)
 
@@ -298,14 +308,15 @@ export async function claimDay($: EngineInterface, key: 'nudged' | 'digest', roo
   })
 }
 
-// The reminder was taken back: true the first time only, and only for a reminder claimed.
-export async function markNudgeCancelled($: EngineInterface, root: string): Promise<boolean> {
-  if (!isPath(root)) return false
-  const name = `nudged:${root}`
+// The reminder was taken back: true the first time only, and only for a reminder claimed on
+// `today` or before (a claim for a later day is no claim).
+export async function markNudgeCancelled($: EngineInterface, list: string, today: string): Promise<boolean> {
+  if (!isPath(list)) return false
+  const name = `nudged:${list}`
 
   return serial(async () => {
     const was = await loadClaim($, name)
-    if (!was || was.cancelled) return false
+    if (!was || was.cancelled || was.day > today) return false
     await $.store.set(name, { ...was, cancelled: true })
 
     return true

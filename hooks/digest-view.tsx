@@ -60,7 +60,8 @@ function answeredLines(p: DigestProject): string[] {
 function drawnOf(p: DigestProject): NonNullable<DigestView>['projects'][number] {
   const isUnreadable = p.error === 'unreadable'
   const base = { name: cleanText(p.display.name), path: cleanText(p.display.path), isCurrent: p.isCurrent }
-  if (p.isQuiet) return { ...base, status: isUnreadable ? 'list unreadable' : 'quiet', lines: [] }
+  // A quiet day still says what has waited longest: it is what a quiet day leaves undone.
+  if (p.isQuiet) return { ...base, status: isUnreadable ? 'list unreadable' : 'quiet', lines: p.waitingLongest ? [cleanText(`Waiting longest: ${p.waitingLongest.title} · ${p.waitingLongest.age}`)] : [] }
   const lines: string[] = []
   if (!isUnreadable) {
     lines.push(section('Asked', p.asked, p.moreAsked))

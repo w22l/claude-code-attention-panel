@@ -352,7 +352,7 @@ Nothing in the file is dropped silently:
 | Notify when something is blocked on you (`notifyBlocked`) | on | Raise one notification when a blocked item appears while you are away. See [Notifications](#notifications) |
 | Minutes before you count as away (`notifyAwayMinutes`) | 10 | How long without activity before you count as away. `0` means always away. A value that is not a number, or is negative, means 10 |
 | Show the item's title in the notification (`notifyIncludeTitle`) | on | Off: the notification only says an item is blocked and waiting on you. The reminder of items waiting too long then carries no title either |
-| Remind me of items that have waited too long (`nudgeStale`) | on | While you are away, one reminder a day per project when items have waited `staleDays` days or more. See [Waiting too long](#waiting-too-long) |
+| Remind me of items that have waited too long (`nudgeStale`) | on | While you are away, from `digestHour`, one reminder a day per list when items have waited `staleDays` days or more. See [Waiting too long](#waiting-too-long) |
 | Days before an item counts as waiting too long (`staleDays`) | 2 | Whole days. 1 or more; anything else means 2 |
 | Tell me once a day that the digest is ready (`digestDaily`) | on | Once a day, from `digestHour`, when the last 24 hours in the project saw activity. Off: nothing is sent; `/attention digest` still works. See [Digest](#digest) |
 | Hour of the daily digest (`digestHour`) | 9 | The local hour, 0 to 23, from which the daily digest is delivered. Anything else means 9 |
@@ -568,7 +568,7 @@ The registry (`projects`), the record of notified items and the activity time li
 
 ## Notifications
 
-When an item of kind `blocked` is still open and unanswered once you are away, the mod raises one notification: **Blocked in <project>**, with the item's title as its text. Nothing else notifies: not decisions, sign-offs or reviews.
+When an item of kind `blocked` is still open and unanswered once you are away, the mod raises one notification: **Blocked in <project>**, with the item's title as its text. Nothing else in the list notifies on its own: not decisions, sign-offs or reviews. Two other notifications have their own options: the reminder of items that have waited too long (`nudgeStale`, see [Waiting too long](#waiting-too-long)) and the daily digest (`digestDaily`, see [Digest](#digest)).
 
 - **Once for each item.** It is not raised again, even in another session, or in a session of another project that shares the same list file (the record is kept per list file). An id that comes back as a new item more than a day after its notification was taken back can notify again.
 - **One for many.** When more than three new blocked items would notify at once, one notification says `N items are blocked in <project>`. It is taken back once none of them is still waiting.
@@ -583,7 +583,7 @@ Three options, in the plugin's settings:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `notifyBlocked` | on | Off: nothing is notified |
+| `notifyBlocked` | on | Off: no blocked item is notified. The reminder of items waiting too long (`nudgeStale`) and the daily digest (`digestDaily`) have their own options |
 | `notifyAwayMinutes` | 10 | Minutes without activity before you count as away. `0` means always away, which is useful for trying it. A value that is not a number, or is negative, means 10 |
 | `notifyIncludeTitle` | on | Off: the notification says `An item is blocked and waiting on you.` and nothing of the item's title. Its heading, `Blocked in <folder name>`, still shows, on a locked screen too |
 
@@ -599,18 +599,19 @@ Limits to know about:
 
 An open item that has waited `staleDays` whole days or more (2 by default) counts as waiting too long. Its age is counted the way the pane draws it, from the date in its `since` field; an item with no readable date never counts.
 
-- **In the pane.** Its age is drawn with a warning sign, for example `⚠ 3d`, and a dim line above the list counts them: `2 waiting more than 2 days` (`day` for one).
+- **In the pane.** Its age is drawn with a warning sign, for example `⚠ 3d`, and a dim line above the list counts them: `2 waiting 2 days or more` (`day` for one). The days are whole days from the date in `since`, which the tool writes as a UTC date.
 - **Only what waits on you.** An item you have answered in the pane and Claude has not closed yet waits on Claude, not on you: it is not marked, counted or reminded of.
-- **A reminder when you are away.** While you are away (the same `notifyAwayMinutes` and the same activity as [Notifications](#notifications)), the mod raises one notification for the project: **Waiting on you in <project>**, with the text `2 items have waited more than 2 days: <title>`, the title being that of the item that has waited longest. With `notifyIncludeTitle` off the text stops at the count. Titles are cleaned of control and invisible characters and clipped to 80 characters.
-- **Once a day per project.** At most one reminder per project per local calendar day, even with several sessions open on it: a session claims the day in the mod's store (`nudged:<project>`) and reads the claim back before it notifies. Nothing is claimed while you are active, so an absence later that day still gets its reminder.
+- **A reminder when you are away.** While you are away (the same `notifyAwayMinutes` and the same activity as [Notifications](#notifications)), the mod raises one notification for the project: **Waiting on you in <project>**, with the text `2 items have waited 2 days or more: <title>` (`1 item has waited 1 day or more` for one), the title being that of the item that has waited longest. With `notifyIncludeTitle` off the text stops at the count. Titles are cleaned of control and invisible characters and clipped to 80 characters.
+- **Not before `digestHour`.** The reminder waits for the same local hour as the daily digest (9 by default), so a session left running overnight does not ping you at midnight, and the reminder and the digest arrive together.
+- **Once a day per list.** At most one reminder per list file per local calendar day, even with several sessions open on it, or several projects that share one list file: a session claims the day in the mod's store (`nudged:<list file>`) and reads the claim back before it notifies. The store has no atomic operation, so this is best effort: in a rare race two sessions could both remind you. Nothing is claimed while you are active, so an absence later that day still gets its reminder. A claim dated after today (a hand edit, or a clock that once ran ahead) counts as no claim.
 - **Taken back, where the channel supports it,** once nothing waits too long any more (answered, closed or removed). Only a list that was read cleanly takes it back; a missing or unreadable list does not. A reminder taken back is not raised again the same day.
 - A project whose list does not exist yet has nothing waiting: nothing is marked and nothing is sent.
 - A reminder that fails to send is not tried again that day. It is independent of `notifyBlocked`: `nudgeStale` turns it off. The marker and the count in the pane stay either way.
-- Like the notifications, it works only for a project with a session running.
+- Like the notifications, it works only for a project with a session running. With many projects open, each project's session sends its own reminder.
 
 ## Digest
 
-`/attention digest` opens the pane on what happened in the last 24 hours, in every project the [All projects](#all-projects) view shows: the project you are in first (even with no list yet), then the others with a list, most recently active first, at most 20 (then `+ N more projects`). Another project whose list does not exist is left out.
+`/attention digest` opens the pane on what happened in the last 24 hours, in every project the [All projects](#all-projects) view shows: the project you are in first (even with no list yet), then the others with a list, most recently active first, at most 20 (then `+ N more projects`). Another project whose list file does not exist is left out, its decision log activity (overturns, delegate runs) included.
 
 ```
 Daily digest · Fri 18 Dec
@@ -625,6 +626,7 @@ Waiting longest: Approve the release notes · 4d
 
 payments-api  quiet
 /Users/you/code/payments-api
+Waiting longest: Approve the release notes · 1w
 
 [ Close ]
 Nothing here is sent to Claude.
@@ -634,9 +636,9 @@ Nothing here is sent to Claude.
 - **Answered**: items whose `respondedAt` is within the last 24 hours, with the exact counts by who answered: `by you`, `by delegate <persona>` (the three personas with the most answers; the rest as `+ N by other delegates`) and `by a rule`. The titles follow on the next line.
 - **Overturned**: answers you overturned in the last 24 hours, from the project's decision log (the time of the overturn, or of the entry for one logged before 0.9.0).
 - **Delegate**: the delegate runs in the last 24 hours (answered, escalated, failed, timed out) and the second opinions asked for. `Delegate: none` when there were none.
-- **Waiting longest**: the open item that has waited longest, and its age. An item answered and not yet closed does not count.
+- **Waiting longest**: the open item that has waited longest, and its age, shown on a quiet day too. An item answered and not yet closed does not count. Only the newest 500 items of the list are looked at, so in a longer list an older item may be missed.
 - At most 5 titles a section, then `+ N more`. A section with nothing says `none`. Titles and persona names are cleaned and clipped to 60 characters.
-- A project with nothing in the window is drawn on one line as `quiet`. A list that exists and cannot be read says `list unreadable`, and shows only what its decision log holds (overturns, delegate runs).
+- A project with nothing in the window is drawn as `quiet` beside its name, with only its waiting-longest line under it. A list that exists and cannot be read says `list unreadable`, and shows only what its decision log holds (overturns, delegate runs).
 - The lists are read as the All projects view reads them (by range, three seconds at most each), the decision logs from the mod's store. While the view is open it is read again every five seconds. It is read-only: no buttons on items, nothing written, nothing sent to Claude, no process or model run. **Close** returns you to the list.
 - Only the newest 500 items of a list and the newest 1,000 log entries are looked at.
 
@@ -644,10 +646,10 @@ Nothing here is sent to Claude.
 
 From `digestHour` (9 by default, local time), a session checks at most every 10 minutes whether its project's last 24 hours held anything: an item asked or answered, an overturn, or a delegate run (second opinions alone do not count). If so, it tells you once:
 
-- a toast, `Daily digest ready: /attention digest`, when you are at the keyboard;
+- a toast, `Daily digest ready: /attention digest`, when you are at the keyboard of this session (its own activity, or its start, within `notifyAwayMinutes`). If you are active only in another session, nothing is sent and the day is not claimed: this session tells you when you come back to it, or by a notification once you are away;
 - a notification through your own channel when you are away (as `notifyAwayMinutes` decides), titled **Daily digest · <project>**, with counts only: `1 asked, 3 answered (1 by delegates), 1 overturned`. No title of any item is in it, and it is not taken back.
 
-Once per project per day, even with several sessions open on it or after a restart: the day is claimed in the mod's store (`digest:<project>`) before anything is sent. A quiet day sends nothing and claims nothing, so activity later that day is delivered at the next check. A project whose list does not exist yet still counts its decision log. A delivery that fails is not tried again that day. `digestDaily` off sends nothing; `/attention digest` still works. Like the notifications, it works only for a project with a session running.
+Once per list file per day, even with several sessions open on it, several projects sharing the list, or after a restart: the day is claimed in the mod's store (`digest:<list file>`) and read back before anything is sent. As with the reminder this is best effort: in a rare race two sessions could both tell you. A claim dated after today counts as no claim. A quiet day sends nothing and claims nothing, so activity later that day is delivered at the next check. A project whose list does not exist yet still counts its decision log. A delivery that fails is not tried again that day. `digestDaily` off sends nothing; `/attention digest` still works. Like the notifications, it works only for a project with a session running, and with many projects open each project's session sends its own; `/attention digest` shows them all.
 
 ## Troubleshooting
 
@@ -682,14 +684,14 @@ Once per project per day, even with several sessions open on it or after a resta
 - It runs one command, `git rev-parse --git-common-dir`, in the project root, once per session, to find the main checkout. With delegation on it also runs `opencode`, `cmux`, `ollama list` (in setup) and a few file commands, as described under Delegated answers.
 - With delegation on it also writes delegate and rule answers onto items in the list; writes the run files and `progress.log` under `~/.claude/attention-panel/runs/`; writes a log export to a path you give; logs your own answers; and runs `opencode`, `tee`, `cmux` and `ollama list`. It keeps the mode, personas, standing rules and decision log in the mod's own store, not in the project. Second opinions are kept there too, up to 100 a project.
 - When you press **Second opinion** it runs `opencode` (and `tee`, and `cmux` if you use it) as a delegate run does, with the persona's model, even with delegation off. It writes the run files and `progress.log` under `~/.claude/attention-panel/runs/`, stores the comment and a hash of the item's wording in the mod's store (`opinions:<project>`), writes a log entry (`log:<project>`), and runs `mkdir` for the run folder. It sends Claude nothing and writes nothing to the list file. The item's text goes to the persona's model, which is a cloud provider if the persona names one. See [Second opinion](#second-opinion).
-- At every session start, whatever the mode, it removes run folders under `~/.claude/attention-panel/runs/` older than 7 days, and it lists the keys of its own store and drops the log, verdicts, lock and second opinions of any other project untouched for 30 days. The reminder and digest claims (`nudged:<project>`, `digest:<project>`) of another project go once it has left the registry of projects and its lock, log and claimed days are all over 30 days old. Settings are kept.
+- At every session start, whatever the mode, it removes run folders under `~/.claude/attention-panel/runs/` older than 7 days, and it lists the keys of its own store and drops the log, verdicts, lock and second opinions of any other project untouched for 30 days. Settings are kept.
 - It makes no network requests itself. With delegation on, or when you ask for a second opinion, the persona's model may: see [Delegated answers](#delegated-answers) and [Second opinion](#second-opinion).
 - It keeps what you have begun and not sent (ticks, an open reply field) in the session's memory, not in the file.
-- It keeps a registry of the projects you have used it in under the store key `projects` (the root and list path of each, and when last seen; at most 50, none older than 90 days), and a record of the notifications it has raised for each list under `notified:<list file>` (the item ids, when, by which session, whether it was taken back, and the batch it was announced in; the newest 200 a list). These records (`projects`, `notified:<list file>`) are not swept automatically; they are small and bounded. To clear one, close Claude Code and delete its key from the mod's store file. It keeps the time you were last active under `active`.
+- It keeps a registry of the projects you have used it in under the store key `projects` (the root and list path of each, and when last seen; at most 50, none older than 90 days), and a record of the notifications it has raised for each list under `notified:<list file>` (the item ids, when, by which session, whether it was taken back, and the batch it was announced in; the newest 200 a list). These records (`projects`, `notified:<list file>`, and the claims `nudged:<list file>` and `digest:<list file>` below) are not swept automatically; they are small and bounded. To clear one, close Claude Code and delete its key from the mod's store file. It keeps the time you were last active under `active`.
 - When you run `/attention all`, and every minute for the status line count, it checks which registered list files exist and reads those of the other registered projects (at most 20), read-only. It writes to none of them and tells Claude nothing. It shows only each item's kind, title and age.
 - When a blocked item is still open and unanswered once you are away, it raises a notification through your own notification channel, and cancels it when the item is answered, where the channel supports that. It sends Claude nothing and writes nothing to the list.
-- For items waiting too long, it keeps the day it last reminded you of each project under `nudged:<project>` (the day, which session, whether it was taken back), and raises at most one reminder a project a day while you are away, taken back once nothing waits too long. See [Waiting too long](#waiting-too-long).
-- For the digest, it keeps the day it last told you of each project under `digest:<project>` (the day and which session), and raises at most one toast or notification a project a day. When you run `/attention digest`, and every five seconds while that view is open, it reads the same lists as `/attention all` (read-only) and the decision logs in its store. When you overturn an answer, the log entry records when (`overturnedAt`). See [Digest](#digest).
+- For items waiting too long, it keeps the day it last reminded you of each list under `nudged:<list file>` (the day, which session, whether it was taken back), and raises at most one reminder a list a day while you are away, from `digestHour`, taken back once nothing waits too long. See [Waiting too long](#waiting-too-long).
+- For the digest, it keeps the day it last told you of each list under `digest:<list file>` (the day and which session), and raises at most one toast or notification a list a day. When you run `/attention digest`, and every five seconds while that view is open, it reads the same lists as `/attention all` (read-only) and the decision logs in its store. When you overturn an answer, the log entry records when (`overturnedAt`). See [Digest](#digest).
 - It registers one command (`/attention`), one pane and two tools.
 
 The mod is a few files in [`hooks/`](hooks/): `register.tsx` holds the hooks and the pane. Read them before installing.

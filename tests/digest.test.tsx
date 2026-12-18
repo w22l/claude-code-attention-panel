@@ -10,6 +10,7 @@ import {
   askedDays,
   buildDigest,
   claimDay,
+  claimOf,
   digestHourOf,
   isStale,
   localDay,
@@ -440,7 +441,7 @@ test('claimDay is true once per day for two sessions sharing a store and false t
   const many = await Promise.all(Array.from({ length: 6 }, (_, n) => claimDay(n % 2 ? one.engine : two.engine, 'nudged', '/d', '2026-12-18')))
   expect(many.filter(Boolean)).toHaveLength(1)
   // a new day can be claimed again, and clears the cancelled mark
-  expect(await markNudgeCancelled(one.engine, '/a')).toBe(true)
+  expect(await markNudgeCancelled(one.engine, '/a', '2026-12-18')).toBe(true)
   expect(await claimDay(one.engine, 'nudged', '/a', '2026-12-18')).toBe(false)
   expect(await claimDay(two.engine, 'nudged', '/a', '2026-12-19')).toBe(true)
   expect(JSON.parse(store.data.get('nudged:/a') as string)).toEqual({ day: '2026-12-19', by: 'two' })
@@ -477,16 +478,35 @@ test('markNudgeCancelled is true once', async () => {
   const store = fakeStore()
   const one = fakeEngine(undefined, { store, sessionId: 'one' })
   const two = fakeEngine(undefined, { store, sessionId: 'two' })
-  expect(await markNudgeCancelled(one.engine, '/a')).toBe(false)
+  expect(await markNudgeCancelled(one.engine, '/a', '2026-12-18')).toBe(false)
   await claimDay(one.engine, 'nudged', '/a', '2026-12-18')
   // one winner by the in-process serial chain; across processes, best effort
-  const both = await Promise.all([markNudgeCancelled(one.engine, '/a'), markNudgeCancelled(two.engine, '/a')])
+  const both = await Promise.all([markNudgeCancelled(one.engine, '/a', '2026-12-18'), markNudgeCancelled(two.engine, '/a', '2026-12-18')])
   expect(both.filter(Boolean)).toHaveLength(1)
-  expect(await markNudgeCancelled(two.engine, '/a')).toBe(false)
+  expect(await markNudgeCancelled(two.engine, '/a', '2026-12-18')).toBe(false)
   expect(JSON.parse(store.data.get('nudged:/a') as string)).toEqual({ day: '2026-12-18', by: 'one', cancelled: true })
-  expect(await markNudgeCancelled(one.engine, 'relative')).toBe(false)
+  expect(await markNudgeCancelled(one.engine, 'relative', '2026-12-18')).toBe(false)
   store.data.set('nudged:/g', JSON.stringify(['junk']))
-  expect(await markNudgeCancelled(one.engine, '/g')).toBe(false)
+  expect(await markNudgeCancelled(one.engine, '/g', '2026-12-18')).toBe(false)
+  // a reminder from an earlier day is still taken back
+  await claimDay(one.engine, 'nudged', '/y', '2026-12-17')
+  expect(await markNudgeCancelled(one.engine, '/y', '2026-12-18')).toBe(true)
+})
+
+// M3: a claim dated after today, or on a day that does not exist, is no claim.
+test('a claim for a later day or an impossible date is no claim', async () => {
+  const store = fakeStore()
+  const one = fakeEngine(undefined, { store, sessionId: 'one' })
+  expect(claimOf({ day: '2026-99-99', by: 'x' })).toBeUndefined()
+  expect(claimOf({ day: '2026-02-30', by: 'x' })).toBeUndefined()
+  expect(claimOf({ day: '2026-12-18', by: 'x' })).toEqual({ day: '2026-12-18', by: 'x' })
+  for (const day of ['9999-12-31', '2026-12-19', '2026-99-99']) {
+    store.data.set('nudged:/f', JSON.stringify({ day, by: 'x' }))
+    // not taken back as if it were today's or an earlier one
+    expect(await markNudgeCancelled(one.engine, '/f', '2026-12-18')).toBe(false)
+    expect(await claimDay(one.engine, 'nudged', '/f', '2026-12-18')).toBe(true)
+    expect(JSON.parse(store.data.get('nudged:/f') as string)).toEqual({ day: '2026-12-18', by: 'one' })
+  }
 })
 
 test('markOverturned stores overturnedAt', async () => {
@@ -499,52 +519,16 @@ test('markOverturned stores overturnedAt', async () => {
   expect(entry?.at).toBe(iso(NOW - 3 * DAY))
 })
 
-test('forgetStale removes nudged: and digest: keys of stale projects only', async () => {
+// I1: the claims are keyed by list file, like phase 3's `notified:`, and are not swept.
+test('forgetStale leaves the nudged: and digest: claims, and still sweeps the log of an old project', async () => {
   const fake = at(fakeEngine())
   const old = iso(NOW - 31 * DAY)
-  const recent = iso(NOW - 2 * DAY)
   const oldDay = utcDate(NOW - 40 * DAY)
   await fake.store.set('log:/old', [{ at: old, id: 'a', title: 't', route: 'owner' }])
-  await fake.store.set('nudged:/old', { day: oldDay, by: 's' })
-  await fake.store.set('digest:/old', { day: oldDay, by: 's' })
-  await fake.store.set('log:/fresh', [{ at: recent, id: 'b', title: 't', route: 'owner' }])
-  await fake.store.set('nudged:/fresh', { day: oldDay, by: 's' })
-  await fake.store.set('digest:/fresh', { day: oldDay, by: 's' })
-  await fake.store.set('log:/here', [{ at: old, id: 'c', title: 't', route: 'owner' }])
-  await fake.store.set('digest:/here', { day: oldDay, by: 's' })
+  await fake.store.set('nudged:/old/l.json', { day: oldDay, by: 's' })
+  await fake.store.set('digest:/old/l.json', { day: oldDay, by: 's' })
   await forgetStale(fake.engine, '/here', NOW)
-  expect([...fake.store.data.keys()].sort()).toEqual(['digest:/fresh', 'digest:/here', 'log:/fresh', 'log:/here', 'nudged:/fresh'])
-})
-
-test('A2: forgetStale sweeps the claims of a delegation-off project once they are old and it left the registry', async () => {
-  const fake = at(fakeEngine())
-  const oldDay = utcDate(NOW - 40 * DAY)
-  const newDay = utcDate(NOW - DAY)
-  // delegation off: claims only, no log, lock, verdicts or opinions
-  await fake.store.set('nudged:/gone', { day: oldDay, by: 's' })
-  await fake.store.set('digest:/gone', { day: oldDay, by: 's' })
-  await fake.store.set('nudged:/recent', { day: newDay, by: 's' })
-  await fake.store.set('digest:/recent', { day: oldDay, by: 's' })
-  await fake.store.set('digest:/here', { day: oldDay, by: 's' })
-  // still in the registry (seen within its 90 days): its claims stay, however old
-  await fake.store.set('nudged:/listed', { day: oldDay, by: 's' })
-  await fake.store.set('projects', { '/listed': { file: '/listed/l.json', at: iso(NOW - 60 * DAY) } })
-  // old claims, but a newer log: the claims stay
-  await fake.store.set('nudged:/logged', { day: oldDay, by: 's' })
-  await fake.store.set('log:/logged', [{ at: iso(NOW - 2 * DAY), id: 'b', title: 't', route: 'owner' }])
-  // a junk claim gives no time to go by
-  await fake.store.set('nudged:/junk', 'garbage')
-  await forgetStale(fake.engine, '/here', NOW)
-  expect([...fake.store.data.keys()].sort()).toEqual([
-    'digest:/here',
-    'digest:/recent',
-    'log:/logged',
-    'nudged:/junk',
-    'nudged:/listed',
-    'nudged:/logged',
-    'nudged:/recent',
-    'projects',
-  ])
+  expect([...fake.store.data.keys()].sort()).toEqual(['digest:/old/l.json', 'nudged:/old/l.json'])
 })
 
 test('no prompt, no list write', async () => {
@@ -560,7 +544,7 @@ test('no prompt, no list write', async () => {
   await buildDigest(fake.engine, '/a', NOW)
   await activityFor(fake.engine, '/a', '/a/l.json', NOW)
   await claimDay(fake.engine, 'digest', '/a', localDay(NOW))
-  await markNudgeCancelled(fake.engine, '/a')
+  await markNudgeCancelled(fake.engine, '/a/l.json', localDay(NOW))
   expect(prompts).toEqual([])
   expect(notes).toEqual([])
   expect(fake.written).toEqual([])

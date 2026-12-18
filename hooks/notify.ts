@@ -170,6 +170,15 @@ export async function isOwnerAway($: EngineInterface): Promise<boolean> {
   return isAway(Math.max(lastActive, shared ?? -Infinity), now, options.awayMinutes)
 }
 
+// Whether this session itself saw the owner recently: its own last activity (or its start) within
+// `notifyAwayMinutes`. Another session's activity does not count here: a toast in this session
+// would land where the owner is not looking.
+export async function isActiveHere($: EngineInterface): Promise<boolean> {
+  const now = await $.clock.now()
+
+  return lastActive !== undefined && !isAway(lastActive, now, options.awayMinutes)
+}
+
 // A session start is where the owner's absence is counted from, whatever the list holds: the
 // first pass seeds it only once a list can be parsed, and an unseeded clock would read as now.
 export async function noteSessionStart($: EngineInterface): Promise<void> {

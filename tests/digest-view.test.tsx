@@ -31,7 +31,7 @@ const BROKEN = '/code/broken'
 const BROKEN_FILE = `${BROKEN}/list.json`
 const READY = 'Daily digest ready: /attention digest'
 const BOTTOM = 'Nothing here is sent to Claude.'
-const CLAIM = 'digest:/proj'
+const CLAIM = `digest:${FILE}`
 
 // This project in the last 24 hours: one item asked, three answered (by the owner, a delegate,
 // a rule), one item waiting since the 14th; one overturn and five delegate entries in the log.
@@ -171,8 +171,14 @@ test('a quiet project is one line; an unreadable list says so, unreadable drawn 
   const all = await texts(ui)
   const at = (text: string) => all.indexOf(text)
 
-  // Quiet: the name and `quiet` on one line, its path, and the next project straight after.
-  expect(all.slice(at('payments-api'), at('payments-api') + 4)).toEqual(['payments-api', 'quiet', OTHER, 'busy'])
+  // Quiet: the name and `quiet` on one line, its path, and (M6) what has waited longest, even on a quiet day.
+  expect(all.slice(at('payments-api'), at('payments-api') + 5)).toEqual([
+    'payments-api',
+    'quiet',
+    OTHER,
+    `Waiting longest: Something from the start of the month · ${ageOf('2026-12-01', NOW)}`,
+    'busy',
+  ])
   // Another project whose list is not there is left out, not drawn unreadable.
   expect(at('old-site')).toBe(-1)
   // Unreadable with log activity: says so, and draws only the log sections it has.
@@ -557,4 +563,44 @@ test('daily: this project with no list and nothing logged sends nothing and clai
   world.store['log:/proj'] = LOG
   await world.clock.advance(10 * MINUTE)
   expect(digestNotifies(world).map(one => one.text)).toEqual(['0 asked, 0 answered (0 by delegates), 1 overturned'])
+})
+
+// M5: another session's activity alone does not let this one toast: it neither delivers nor claims,
+// and delivers as a notification once the owner is away (or a toast when they come back to it).
+test('active only in another session: nothing and no claim; a notification once away', { timeoutMs: 20_000 }, async ($, on) => {
+  // Started at 08:00 and untouched here; at 09:00 another session says the owner is at its keyboard.
+  const world = world0(on, new Date(2026, 11, 18, 8).getTime())
+  await $.session.start(START)
+  await world.clock.advance(HOUR - MINUTE)
+  world.store.active = iso(world.clock.now())
+  await world.clock.advance(MINUTE + 5000)
+  expect(digestToasts(world)).toEqual([])
+  expect(digestNotifies(world)).toEqual([])
+  expect(world.store[CLAIM]).toBeUndefined()
+
+  // The other session falls silent: away after 10 minutes, delivered at the next check.
+  await world.clock.advance(20 * MINUTE)
+  expect(digestToasts(world)).toEqual([])
+  expect(digestNotifies(world)).toHaveLength(1)
+  expect(world.store[CLAIM]).toEqual({ day: TODAY, by: 's1' })
+})
+
+// I1: a project that shares this list file already had today's digest: none here.
+test('two projects sharing one list file: one digest a day', { options: { notifyAwayMinutes: 0 } }, async ($, on) => {
+  const world = world0(on)
+  world.store[CLAIM] = { day: TODAY, by: 'other-project' }
+  await $.session.start(START)
+  await world.clock.advance(HOUR)
+  expect(digestNotifies(world)).toEqual([])
+  expect(Object.keys(world.store).filter(key => key.startsWith('digest:'))).toEqual([CLAIM])
+})
+
+// M3: a digest claim for a later day is no claim.
+test('a digest claim for a later day does not stop today\'s', { options: { notifyAwayMinutes: 0 } }, async ($, on) => {
+  const world = world0(on)
+  world.store[CLAIM] = { day: '9999-12-31', by: 's2' }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(digestNotifies(world)).toHaveLength(1)
+  expect(world.store[CLAIM]).toEqual({ day: TODAY, by: 's1' })
 })

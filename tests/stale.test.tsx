@@ -1,7 +1,12 @@
 import { expect, test } from 'claude-code/testing'
 
+import type { EngineInterface } from 'claude-code'
+
 import { localDay } from '../hooks/digest'
-import { PANE, START, list, session } from './world'
+import { configureNotify } from '../hooks/notify'
+import { configureStale, kickStale, startStale } from '../hooks/stale'
+import { fakeEngine } from './fake-engine'
+import { FILE, PANE, START, list, session } from './world'
 import type { Entry } from './world'
 
 type World = ReturnType<typeof session>
@@ -9,11 +14,12 @@ type Pane = { findAll: (q: Record<string, unknown>) => Promise<Array<{ text?: st
 
 const NOW = Date.parse('2026-12-18T12:00:00Z')
 const MINUTE = 60_000
-const KEY = 'stale:/proj'
-const NUDGED = 'nudged:/proj'
-// The daily digest is off here: these tests count the stale reminder alone.
-const ALWAYS = { options: { notifyAwayMinutes: 0, digestDaily: false } }
-const SOON = { options: { notifyAwayMinutes: 2, digestDaily: false } }
+const KEY = `stale:${FILE}`
+const NUDGED = `nudged:${FILE}`
+// The daily digest is off here: these tests count the stale reminder alone. The reminder waits
+// for digestHour (local time); 0 lets it go at any hour of the fixed clock, whatever the zone.
+const ALWAYS = { options: { notifyAwayMinutes: 0, digestDaily: false, digestHour: 0 } }
+const SOON = { options: { notifyAwayMinutes: 2, digestDaily: false, digestHour: 0 } }
 const item = (id: string, since: unknown, extra: Entry = {}): Entry => ({ id, kind: 'decision', title: `Item ${id}`, ...(since === undefined ? {} : { since }), ...extra })
 
 const texts = async (ui: Pane): Promise<string[]> => (await ui.findAll({ type: 'Text' })).map(one => one.text ?? '')
@@ -37,9 +43,9 @@ test("a stale item's age is drawn with ⚠ and the header counts them", async ($
   expect(all).toContain('⚠ 2d')
   expect(all).toContain('today')
   expect(all).not.toContain('⚠ today')
-  expect(all).toContain('2 waiting more than 2 days')
+  expect(all).toContain('2 waiting 2 days or more')
   // The header sits above the list.
-  expect(all.indexOf('2 waiting more than 2 days')).toBeLessThan(all.findIndex(one => one.startsWith('Decide')))
+  expect(all.indexOf('2 waiting 2 days or more')).toBeLessThan(all.findIndex(one => one.startsWith('Decide')))
 })
 
 test('a fresh item and an item with no since are not marked', async ($, on) => {
@@ -48,7 +54,7 @@ test('a fresh item and an item with no since are not marked', async ($, on) => {
   const all = await pane($, world)
 
   expect(all.filter(one => one.includes('⚠'))).toEqual([])
-  expect(all.filter(one => one.includes('waiting more than'))).toEqual([])
+  expect(all.filter(one => one.includes(' or more'))).toEqual([])
   expect(all).toContain('1d')
 })
 
@@ -57,7 +63,7 @@ test('away with a stale item: exactly one reminder, with the project name, count
   await $.session.start(START)
   await world.clock.advance(5000)
 
-  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '2 items have waited more than 2 days: Approve the release', key: KEY }])
+  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '2 items have waited 2 days or more: Approve the release', key: KEY }])
   // The claim was in the store, naming this session, before the notification was asked for.
   expect(world.notifies[0]?.store[NUDGED]).toEqual({ day: localDay(world.clock.now()), by: 's1' })
 
@@ -144,12 +150,12 @@ test('an item answered a moment ago gets no reminder', ALWAYS, async ($, on) => 
   expect(world.store[NUDGED]).toBeUndefined()
   // Nor marked or counted in the pane: it waits on Claude now, not on the owner.
   const before = await pane($, world)
-  expect(before.filter(one => one.includes('⚠') || one.includes('waiting more than'))).toEqual([])
+  expect(before.filter(one => one.includes('⚠') || one.includes(' or more'))).toEqual([])
 
   world.text = list(item('a', '2026-12-10', { response: 'accepted', title: 'Answered one' }), item('c', '2026-12-12', { title: 'Still open' }))
   await world.clock.advance(5000)
-  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 item has waited more than 2 days: Still open', key: KEY }])
-  expect(await pane($, world)).toContain('1 waiting more than 2 days')
+  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 item has waited 2 days or more: Still open', key: KEY }])
+  expect(await pane($, world)).toContain('1 waiting 2 days or more')
 })
 
 test('when nothing is stale any more the reminder is taken back, once', ALWAYS, async ($, on) => {
@@ -187,7 +193,7 @@ test("another session's reminder is taken back at the first list that was read",
   expect(world.cancels).toEqual([KEY])
 })
 
-test('nudgeStale off silences it', { options: { nudgeStale: false, notifyAwayMinutes: 0, digestDaily: false } }, async ($, on) => {
+test('nudgeStale off silences it', { options: { nudgeStale: false, notifyAwayMinutes: 0, digestDaily: false, digestHour: 0 } }, async ($, on) => {
   const world = session(on, list(item('a', '2026-12-10')), NOW)
   await $.session.start(START)
   await world.clock.advance(30_000)
@@ -195,23 +201,23 @@ test('nudgeStale off silences it', { options: { nudgeStale: false, notifyAwayMin
   expect(world.store[NUDGED]).toBeUndefined()
 })
 
-test('staleDays sets the threshold', { options: { staleDays: 3, notifyAwayMinutes: 0, digestDaily: false } }, async ($, on) => {
+test('staleDays sets the threshold', { options: { staleDays: 3, notifyAwayMinutes: 0, digestDaily: false, digestHour: 0 } }, async ($, on) => {
   const world = session(on, list(item('two', '2026-12-16'), item('three', '2026-12-15', { title: 'Three days' })), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
-  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 item has waited more than 3 days: Three days', key: KEY }])
+  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 item has waited 3 days or more: Three days', key: KEY }])
   const all = await pane($, world)
   expect(all).toContain('⚠ 3d')
   expect(all).toContain('2d')
   expect(all).not.toContain('⚠ 2d')
-  expect(all).toContain('1 waiting more than 3 days')
+  expect(all).toContain('1 waiting 3 days or more')
 })
 
-test('a staleDays below 1 means 2', { options: { staleDays: 0, notifyAwayMinutes: 0, digestDaily: false } }, async ($, on) => {
+test('a staleDays below 1 means 2', { options: { staleDays: 0, notifyAwayMinutes: 0, digestDaily: false, digestHour: 0 } }, async ($, on) => {
   const world = session(on, list(item('two', '2026-12-16')), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
-  expect(world.notifies[0]?.text).toBe('1 item has waited more than 2 days: Item two')
+  expect(world.notifies[0]?.text).toBe('1 item has waited 2 days or more: Item two')
 })
 
 test('a throwing notify does not break the pass', ALWAYS, async ($, on) => {
@@ -236,7 +242,7 @@ test('hostile titles are cleaned and clipped to 80', ALWAYS, async ($, on) => {
   await $.session.start(START)
   await world.clock.advance(5000)
   const text = world.notifies[0]?.text ?? ''
-  const prefix = '1 item has waited more than 2 days: '
+  const prefix = '1 item has waited 2 days or more: '
   expect(text.startsWith(prefix)).toBe(true)
   const title = text.slice(prefix.length)
   expect(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)).toBe(false)
@@ -249,7 +255,7 @@ test('a title that cleans to nothing is sent as (untitled)', ALWAYS, async ($, o
   const world = session(on, list(item('a', '2026-12-10', { title: '\u0007​' })), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
-  expect(world.notifies[0]?.text).toBe('1 item has waited more than 2 days: (untitled)')
+  expect(world.notifies[0]?.text).toBe('1 item has waited 2 days or more: (untitled)')
 })
 
 test('no prompt, no list write', ALWAYS, async ($, on) => {
@@ -266,20 +272,20 @@ test('no prompt, no list write', ALWAYS, async ($, on) => {
   expect(text).toContain('Item a')
 })
 
-test('notifyIncludeTitle off: the reminder carries no item text', { options: { notifyIncludeTitle: false, notifyAwayMinutes: 0, digestDaily: false } }, async ($, on) => {
+test('notifyIncludeTitle off: the reminder carries no item text', { options: { notifyIncludeTitle: false, notifyAwayMinutes: 0, digestDaily: false, digestHour: 0 } }, async ($, on) => {
   const world = session(on, list(item('a', '2026-12-10', { title: 'The secret plan' })), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
-  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 item has waited more than 2 days', key: KEY }])
+  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 item has waited 2 days or more', key: KEY }])
 })
 
-test('one item and one day are said in the singular', { options: { staleDays: 1, notifyAwayMinutes: 0, digestDaily: false } }, async ($, on) => {
+test('one item and one day are said in the singular', { options: { staleDays: 1, notifyAwayMinutes: 0, digestDaily: false, digestHour: 0 } }, async ($, on) => {
   const world = session(on, list(item('a', '2026-12-17', { title: 'Yesterday' })), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
-  expect(world.notifies[0]?.text).toBe('1 item has waited more than 1 day: Yesterday')
+  expect(world.notifies[0]?.text).toBe('1 item has waited 1 day or more: Yesterday')
   const all = await pane($, world)
-  expect(all).toContain('1 waiting more than 1 day')
+  expect(all).toContain('1 waiting 1 day or more')
   expect(all.filter(one => one.includes('1 days'))).toEqual([])
 })
 
@@ -309,5 +315,102 @@ test('a project with no list: nothing stale, no reminder, nothing claimed', ALWA
   expect(world.notifies).toEqual([])
   expect(world.cancels).toEqual([])
   expect(world.store[NUDGED]).toBeUndefined()
-  expect((await pane($, world)).filter(one => one.includes('waiting more than'))).toEqual([])
+  expect((await pane($, world)).filter(one => one.includes(' or more'))).toEqual([])
+})
+
+// I1: the reminder belongs to the list file, not the project root: another project that shares
+// this list (its session claimed today under the same file) means no second reminder, a single
+// take-back, and the keys name the list file.
+test('two projects sharing one list file: one reminder, one take-back', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  // What a session of the other project, /other, reading this same list wrote today.
+  world.store[NUDGED] = { day: localDay(NOW), by: 'other-project' }
+  await $.session.start(START)
+  await world.clock.advance(30_000)
+  expect(world.notifies).toEqual([])
+  expect(Object.keys(world.store).filter(key => key.startsWith('nudged:'))).toEqual([NUDGED])
+
+  world.text = list(item('a', '2026-12-10', { done: true }))
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([KEY])
+  await world.clock.advance(30_000)
+  expect(world.cancels).toEqual([KEY])
+})
+
+// I3: not before digestHour, local time, so a session left running overnight does not ping at midnight.
+test('the reminder waits for digestHour: nothing at 00:05, one at the hour', { options: { notifyAwayMinutes: 0, digestDaily: false, digestHour: 1 }, timeoutMs: 20_000 }, async ($, on) => {
+  const early = new Date(2026, 11, 18, 0, 5).getTime()
+  const world = session(on, list(item('a', '2026-12-10')), early)
+  await $.session.start(START)
+  await world.clock.advance(30 * MINUTE)
+  expect(world.notifies).toEqual([])
+  expect(world.store[NUDGED]).toBeUndefined()
+
+  await world.clock.advance(new Date(2026, 11, 18, 1).getTime() - world.clock.now() + 5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY])
+  await world.clock.advance(30 * MINUTE)
+  expect(world.notifies.length).toBe(1)
+})
+
+// M3: a claim dated after today (a hand edit, a clock that once ran ahead) is no claim.
+test('a claim for a later day, or not a real date, does not stop today\'s reminder', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  world.store[NUDGED] = { day: '9999-12-31', by: 's2' }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY])
+  expect(world.store[NUDGED]).toEqual({ day: localDay(NOW), by: 's1' })
+})
+
+test('a claim on a day that does not exist is no claim', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  world.store[NUDGED] = { day: '2026-99-99', by: 's2' }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY])
+})
+
+// I2: a reminder that does not settle holds at most one pass waiting behind it.
+test('a never-settling notify does not grow the chain', async () => {
+  const fake = fakeEngine()
+  fake.clock.time = NOW
+  let sends = 0
+  let release = () => {}
+  const hold = new Promise<void>(done => {
+    release = done
+  })
+  const notify = () => {
+    sends += 1
+
+    return hold
+  }
+  const engine = { ...fake.engine, ui: { notify, cancelNotify: async () => undefined } } as unknown as EngineInterface
+  configureNotify({ notifyAwayMinutes: 0 })
+  configureStale({ digestHour: 0 })
+  startStale()
+  let boards = 0
+  const deps = {
+    root: async () => '/proj',
+    file: async () => FILE,
+    board: async () => {
+      boards += 1
+
+      return { items: [{ id: 'a', kind: 'decision' as const, title: 'Item a', since: '2026-12-10' }] }
+    },
+  }
+  const flush = async () => {
+    for (let n = 0; n < 100; n += 1) await Promise.resolve()
+  }
+  kickStale(engine, deps)
+  await flush()
+  expect(sends).toBe(1)
+  const before = boards
+  for (let n = 0; n < 20; n += 1) kickStale(engine, deps)
+  await flush()
+  expect(boards).toBe(before)
+  release()
+  await flush()
+  // Twenty kicks while the reminder hung: one pass ran after it, not twenty.
+  expect(boards - before).toBe(1)
+  startStale()
 })

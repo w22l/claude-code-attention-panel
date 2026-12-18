@@ -42,11 +42,11 @@ An item that has waited for days is easy to forget, especially when the owner is
 
 An open item is **stale** when its age is at least `staleDays` (option; default 2) whole days, counted by the same arithmetic as the age the pane already draws (`ageOf` in `hooks/format.ts`), so the marker, the header count and the reminder always agree. An item with no readable `since` is never stale.
 
-- Pane: the age shown on an item already reads `today`, `2d`; a stale item's age is drawn with a leading `⚠ `. A dim line above the list, `N waiting more than <staleDays> days` (`day` when `staleDays` is 1), shows when N > 0. Plain text, no colour rule.
-- Reminder: on the routine refresh, when the owner is **away** (phase 3) and the project has at least one stale open item and no reminder has been raised for it today, raise `$.ui.notify` with title `Waiting on you in <project>` and text `<N> items have waited more than <staleDays> days: <first stale title, cleaned, clipped to 80>` (singular for one: `1 item has waited more than 1 day`). The claim is recorded first in store key `nudged:${root}` (`{ day, by, cancelled? }`, `day` the local calendar date `YYYY-MM-DD`), read back, and only if it still names this session does the session notify (best effort across processes, as in phase 3). At most one per project per local day. The notification key is `stale:<root>`. When no stale items remain and the entry is not `cancelled`, any session that sees it calls `cancelNotify` for that key and marks the entry `cancelled`, once.
+- Pane: the age shown on an item already reads `today`, `2d`; a stale item's age is drawn with a leading `⚠ `. A dim line above the list, `N waiting <staleDays> days or more` (`day` when `staleDays` is 1; `since` is a UTC date and the count is whole UTC days, so an item counts from exactly `staleDays`), shows when N > 0. Plain text, no colour rule.
+- Reminder: on the routine refresh, when the owner is **away** (phase 3) and the project has at least one stale open item and no reminder has been raised for it today, raise `$.ui.notify` with title `Waiting on you in <project>` and text `<N> items have waited <staleDays> days or more: <first stale title, cleaned, clipped to 80>` (singular for one: `1 item has waited 1 day or more`). The claim is recorded first in store key `nudged:<list file>` (keyed by the list's absolute path, as phase 3's `notified:` is; `{ day, by, cancelled? }`, `day` the local calendar date `YYYY-MM-DD`), read back, and only if it still names this session does the session notify (best effort across processes, as in phase 3). At most one per list file per local day, and not before `digestHour` local time. The notification key is `stale:<list file>`, cleaned and clipped. A claim dated after today is no claim. When no stale items remain and the entry is not `cancelled`, any session that sees it calls `cancelNotify` for that key and marks the entry `cancelled`, once.
 - Options: `nudgeStale` (boolean, default true), `staleDays` (default 2; invalid or below 1 means 2).
 - An item that is answered but not yet closed is excluded from the marker, the header count and the reminder: it waits on Claude, not on you.
-- Phase 3's `notifyIncludeTitle` applies: when it is off, the reminder text is only `<N> items have waited more than <staleDays> days`, with no item title.
+- Phase 3's `notifyIncludeTitle` applies: when it is off, the reminder text is only `<N> items have waited <staleDays> days or more`, with no item title.
 
 ### The digest (4.3)
 
@@ -70,12 +70,12 @@ claude-code-attention-panel
 
 ### Once a day (4.3)
 
-Option `digestDaily` (boolean, default true) and `digestHour` (0 to 23, default 9, local time). On the routine refresh, when the local time is at or after `digestHour`, this session has not delivered today's digest for its project (store key `digest:${root}` = `{ day, by }`, claimed and read back as above), and the window holds any activity for the project (an item asked or answered, an overturn, or a delegate run), the session delivers: a toast `Daily digest ready: /attention digest` when the owner is active, or `$.ui.notify` (title `Daily digest · <project>`, text `<asked> asked, <answered> answered (<by delegates> by delegates), <overturned> overturned`) when away. Quiet days deliver nothing.
+Option `digestDaily` (boolean, default true) and `digestHour` (0 to 23, default 9, local time). On the routine refresh, when the local time is at or after `digestHour`, this session has not delivered today's digest for its project (store key `digest:<list file>` = `{ day, by }`, claimed and read back as above), and the window holds any activity for the project (an item asked or answered, an overturn, or a delegate run), the session delivers: a toast `Daily digest ready: /attention digest` when the owner is active in this session (its own activity within `notifyAwayMinutes`; active only in another session: nothing sent, nothing claimed), or `$.ui.notify` (title `Daily digest · <project>`, text `<asked> asked, <answered> answered (<by delegates> by delegates), <overturned> overturned`) when away. Quiet days deliver nothing.
 
 ### Safety
 
 - No `$.prompt`, no list-file write, no `answer()`. Text only from list titles, persona names and project names, cleaned.
-- New store keys: `nudged:${root}`, `digest:${root}`; each holds a day and a session id; bounded (one entry per project; projects pruned with the registry's 90-day rule, the sweep in `forgetStale` also removes them).
+- New store keys: `nudged:<list file>`, `digest:<list file>`; each holds a day and a session id; bounded (one entry per list file). Like phase 3's `notified:<list file>` they are not swept by `forgetStale`.
 - Bounded work: 20 projects, 5 titles per section, one read per project at most every 5 seconds while the view is open.
 
 ### Files

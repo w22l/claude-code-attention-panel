@@ -4,12 +4,12 @@
 
 Reminders and the digest. 2026-12-19.
 
-- Items waiting too long: an open item that has waited `staleDays` whole days or more (option, default 2) has its age drawn with `⚠` in the pane, and a dim line above the list counts them (`2 waiting more than 2 days`). An item you answered that Claude has not closed yet waits on Claude, not you: it is not marked, counted or reminded of.
-- While you are away, one reminder a day per project, **Waiting on you in <project>**, with the count and the title of the item that has waited longest (no title with `notifyIncludeTitle` off). Claimed once a local day in the store (`nudged:<project>`) across sessions, and taken back, where the channel supports it, once nothing waits too long. `nudgeStale` (on) turns it off; the marker stays.
+- Items waiting too long: an open item that has waited `staleDays` whole days or more (option, default 2) has its age drawn with `⚠` in the pane, and a dim line above the list counts them (`2 waiting 2 days or more`). An item you answered that Claude has not closed yet waits on Claude, not you: it is not marked, counted or reminded of.
+- While you are away, and not before `digestHour`, one reminder a day per list file, **Waiting on you in <project>**, `2 items have waited 2 days or more: <title>` (the item that has waited longest; no title with `notifyIncludeTitle` off). Claimed once a local day in the store (`nudged:<list file>`) across sessions and projects sharing the list, best effort, and taken back, where the channel supports it, once nothing waits too long. `nudgeStale` (on) turns it off; the marker stays.
 - `/attention digest` shows the last 24 hours of every project the all-projects view shows (this one first; another project with no list is left out): Asked, Answered with the exact counts by you, by each delegate persona and by a rule, Overturned, the delegate's runs and second opinions, and the item waiting longest. At most 5 titles a section, `quiet` for a project with nothing, `list unreadable` for a list that cannot be read. Read-only, and nothing is sent to Claude.
-- The daily digest: from `digestHour` (default 9, local), once a day per project when the last 24 hours held activity, a toast when you are at the keyboard or one notification with the counts only when you are away. Claimed in the store (`digest:<project>`); quiet days send nothing. `digestDaily` (on) turns it off.
-- The decision log records when an answer was overturned (`overturnedAt`). The claims of a project that left the registry are swept with its log after 30 days.
-- 483 tests in all; every 0.8.0 test still passes.
+- The daily digest: from `digestHour` (default 9, local), once a day per list file when the last 24 hours held activity, a toast when you are at this session's keyboard or one notification with the counts only when you are away (active only in another session: nothing yet, and nothing claimed). Claimed in the store (`digest:<list file>`), best effort; quiet days send nothing. A claim dated after today counts as none. `digestDaily` (on) turns it off.
+- The digest draws the item waiting longest on a quiet day too. The decision log records when an answer was overturned (`overturnedAt`). The claims are keyed by list file, like `notified:`, and are not swept.
+- 491 tests in all; every 0.8.0 test still passes.
 
 ## 0.8.0
 
