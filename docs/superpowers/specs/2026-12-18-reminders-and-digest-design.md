@@ -40,10 +40,10 @@ An item that has waited for days is easy to forget, especially when the owner is
 
 ### Stale items (4.2)
 
-An open item is **stale** when its age is at least `staleDays` (option; default 2) whole days. An item with no readable `since` is never stale.
+An open item is **stale** when its age is at least `staleDays` (option; default 2) whole days, counted by the same arithmetic as the age the pane already draws (`ageOf` in `hooks/format.ts`), so the marker, the header count and the reminder always agree. An item with no readable `since` is never stale.
 
 - Pane: the age shown on an item already reads `today`, `2d`; a stale item's age is drawn with a leading `⚠ `. A dim line above the list, `N waiting more than <staleDays> days`, shows when N > 0. Plain text, no colour rule.
-- Reminder: on the routine refresh, when the owner is **away** (phase 3) and the project has at least one stale open item and no reminder has been raised for it today, raise `$.ui.notify` with title `Waiting on you in <project>` and text `<N> items have waited more than <staleDays> days: <first stale title, cleaned, clipped to 80>`. The claim is recorded first in store key `nudged:${root}` (`{ day, by }`), read back, and only if it still names this session does the session notify (best effort across processes, as in phase 3). At most one per project per local day. The notification key is `stale:<root>`. When no stale items remain, any session that sees it calls `cancelNotify` for that key once.
+- Reminder: on the routine refresh, when the owner is **away** (phase 3) and the project has at least one stale open item and no reminder has been raised for it today, raise `$.ui.notify` with title `Waiting on you in <project>` and text `<N> items have waited more than <staleDays> days: <first stale title, cleaned, clipped to 80>`. The claim is recorded first in store key `nudged:${root}` (`{ day, by, cancelled? }`, `day` the local calendar date `YYYY-MM-DD`), read back, and only if it still names this session does the session notify (best effort across processes, as in phase 3). At most one per project per local day. The notification key is `stale:<root>`. When no stale items remain and the entry is not `cancelled`, any session that sees it calls `cancelNotify` for that key and marks the entry `cancelled`, once.
 - Options: `nudgeStale` (boolean, default true), `staleDays` (default 2; invalid or below 1 means 2).
 
 ### The digest (4.3)
@@ -60,7 +60,7 @@ claude-code-attention-panel
   Waiting longest: Approve the release notes · 4d
 ```
 
-- **Asked**: open or closed items whose `since` date is yesterday or today (a date-only `since` makes this a day-level cut). **Answered**: items whose `respondedAt` is within 24 hours; the answerer is `you` when `answeredBy` is absent, `delegate <persona>` for `delegate:<persona>`, `a rule` for `rule`. **Overturned**: entries of the project's decision log (store key `log:${root}`) with `overturned` and `at` within 24 hours, by title. **Delegate**: counts of log entries within 24 hours by outcome (runs = routes `delegate` with an outcome), and `comments asked for` = entries of route `opinion`. **Waiting longest**: the oldest open item and its age.
+- **Asked**: open or closed items whose `since` date is yesterday or today (a date-only `since` makes this a day-level cut). **Answered**: items whose `respondedAt` is within 24 hours; the answerer is `you` when `answeredBy` is absent, `delegate <persona>` for `delegate:<persona>`, `a rule` for `rule`. **Overturned**: entries of the project's decision log (store key `log:${root}`) with `overturned` and `overturnedAt` (the time of the overturn; `markOverturned` now stores it; an older entry without it falls back to `at`) within 24 hours, by title. **Delegate**: counts of log entries within 24 hours by outcome (runs = routes `delegate` with an outcome), and `comments asked for` = entries of route `opinion`. **Waiting longest**: the oldest open item and its age.
 - A section with nothing says `none`. Titles are cleaned and clipped to 60; each list shows at most 5 titles then `+ N more`. A project with nothing at all in the window is shown as `quiet` on one line.
 - The reads are the same bounded reads as the all-projects view (ranged, 3-second timeout, `list unreadable` on failure); the logs come from the store, no process or model runs.
 - Read-only. Bottom line: `Nothing here is sent to Claude.`
@@ -87,6 +87,16 @@ Option `digestDaily` (boolean, default true) and `digestHour` (0 to 23, default 
 - **4.1** This design is committed and a builder check has read it.
 - **4.2** A project with a stale open item, and the owner away, gets exactly one reminder per local day, even with two sessions on the project; none while the owner is active, none when nothing is stale, none for an item with no `since`; it is taken back when no stale item remains; `nudgeStale` off silences it; stale items are marked in the pane and counted in a header line; no prompt, no list write; a failing notify does not break the pass.
 - **4.3** `/attention digest` lists asked, answered (by you, a delegate persona or a rule), overturned and delegate counts for the last 24 hours, for every registered project (current first, at most 20), with unreadable lists shown as such and no writes, prompts, processes or model runs; the daily delivery happens once per project per day after `digestHour`, only when there was activity, as a toast when active and a native notification when away; `digestDaily` off silences it; every window edge (an `at` exactly 24 h old, a day boundary, a date-only `since`) is tested.
+
+## Settled from the builder check (Claude's calls)
+
+- Answered and closed items stay in the list file (the mod never prunes it), so Asked and Answered read them; a bounded reader returns all items (at most 500 per list) next to the open-only one used by the all-projects view.
+- Staleness and the pane's age use the same day arithmetic (`ageOf`). The once-a-day claims (`nudged:`, `digest:`) and `digestHour` use the local calendar date and local time. A date-only `since` is compared as a date string for the digest's Asked cut.
+- One digest claim per project per local day, whatever the channel: a toast at the keyboard, or a native notification when away; an owner who leaves later that day gets nothing more. A claim whose delivery throws stays claimed (no retry storm).
+- Each session delivers for its own project only; a project with no session running gets no delivery (its digest is still in `/attention digest`).
+- The delivery check runs at most every 10 minutes once `digestHour` is reached and today's claim is not made: it reads the list (3-second bound) and the log first, and claims and delivers only if the window holds activity. An unreadable list still counts log-only activity (overturns, delegate runs).
+- `digest` is a view like `all`: the same mechanism, mutually exclusive with the other views.
+- The phase 3 away and notify helpers are used as built in `hooks/notify.ts` (read their real signatures when building the steps that need them).
 
 ## Left to the builder
 
