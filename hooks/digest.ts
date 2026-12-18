@@ -255,12 +255,19 @@ export async function activityFor(
   return { asked: w.asked.length, answered: w.answered.length, byDelegates: w.byDelegates, overturned: w.overturned.length, runs: w.delegate.runs, listReadable: items !== undefined }
 }
 
-// The notification key of a list's reminder (`stale`) or digest (`digest`): the kind and a hash
-// of the whole path, so two long paths that share a prefix never share a key. The host takes a
-// key of 1 to 64 characters with no hidden characters or spaces, so no path text goes in it
-// (a real path would pass 64). One helper for both, so sending and taking back name the same key.
+// Every notification key the mod sends: its kind and a hash of its parts (the list's absolute
+// path, and for a blocked item its id or a batch's time). The host takes a key of 1 to 64
+// characters with no hidden characters or spaces, and a real path alone passes 64, so no path or
+// id text goes in: a kind of at most 7 letters and 28 hex digits, 36 at most. The parts are hashed
+// as one JSON array, so ("/a:b", "c") and ("/a", "b:c") differ. One helper, so sending and taking
+// back always name the same key.
+export function notifyKeyOf(kind: 'blocked' | 'stale' | 'digest', ...parts: string[]): string {
+  return `${kind}:${hash(JSON.stringify(parts))}`
+}
+
+// The notification key of a list's reminder (`stale`) or digest (`digest`).
 export function listKeyOf(prefix: 'stale' | 'digest', list: string): string {
-  return `${prefix}:${hash(list)}`
+  return notifyKeyOf(prefix, list)
 }
 
 type Claim = { day: string; by: string; cancelled?: true }

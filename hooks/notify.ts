@@ -1,6 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { ActionItem } from '../types'
+import { notifyKeyOf } from './digest'
 import { isOpen } from './format'
 import { awayMinutesOf, cleanText, clip, isAway, lastActiveShared, loadNotified, markBatch, markCancelled, nameOf, noteActive, takeNotified, unmarkCancelled } from './projects'
 
@@ -47,10 +48,11 @@ export function notifyText(project: string, title: string, includeTitle: boolean
 }
 
 // Keyed by the list's absolute path, the same for every session and project that reads that list.
-// The path and the id are untrusted text (a hand-edited registry, a hand-edited list): cleaned
-// here, the one place a key is made, so sending and taking back always name the same key.
-const keyOf = (list: string, id: string): string => `blocked:${cleanText(list)}:${cleanText(id)}`
-const batchKeyOf = (list: string, at: number): string => `blocked:${cleanText(list)}:batch:${at}`
+// The path and the id are untrusted text (a hand-edited registry, a hand-edited list) and of any
+// length: hashed (notifyKeyOf), so the key stays within the host's 64 characters and sending and
+// taking back always name the same key. 0.8.0 put them in as text, and the host refused most.
+const keyOf = (list: string, id: string): string => notifyKeyOf('blocked', list, id)
+const batchKeyOf = (list: string, at: number): string => notifyKeyOf('blocked', list, 'batch', String(at))
 
 // What a pass needs of the mod: the project, the list's absolute path, the list as the pane last
 // read it, whether the list file is there (a failed read and a missing file look the same on the

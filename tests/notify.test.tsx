@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
+import { notifyKeyOf } from '../hooks/digest'
 import { notifyText } from '../hooks/notify'
 import type { ProcessRunResult } from 'claude-code'
 
@@ -7,8 +8,9 @@ import { ATTENTION, FILE, PANE, START, list, saved, session } from './world'
 import type { Entry } from './world'
 
 const MINUTE = 60_000
-// Keyed by the list's absolute path, so projects that share one list share one record.
-const KEY = (id: string) => `blocked:${FILE}:${id}`
+// Keyed by the list's absolute path, so projects that share one list share one record; the key is
+// a hash of the path and the id, since the host takes at most 64 characters.
+const KEY = (id: string) => notifyKeyOf('blocked', FILE, id)
 const NOTIFIED = `notified:${FILE}`
 const ALWAYS = { options: { notifyAwayMinutes: 0 } }
 // Away after two minutes, so a test can walk the clock through several absences quickly.
@@ -168,7 +170,7 @@ test("any session cancels an answered item's notification, once", ALWAYS, async 
   // b is answered, c closed, e removed.
   world.text = list(blocked('b', { response: 'answered', note: 'ok' }), blocked('c', { done: true }))
   await world.clock.advance(5000)
-  expect([...world.cancels].sort()).toEqual([KEY('b'), KEY('c'), KEY('e')])
+  expect([...world.cancels].sort()).toEqual([KEY('b'), KEY('c'), KEY('e')].sort())
   const entries = world.store[NOTIFIED] as Record<string, { cancelled?: boolean }>
   expect([entries.b?.cancelled, entries.c?.cancelled, entries.e?.cancelled]).toEqual([true, true, true])
 
@@ -518,7 +520,7 @@ test('I2: two projects sharing one list file share one notification and one canc
   expect(world.notifies).toEqual([])
   world.files['/shared/items.json'] = list(blocked('b', { done: true }))
   await world.clock.advance(10_000)
-  expect(world.cancels).toEqual(['blocked:/shared/items.json:b'])
+  expect(world.cancels).toEqual([notifyKeyOf('blocked', '/shared/items.json', 'b')])
 })
 
 test('I3: a blocked item the delegate answers never pings the owner', ALWAYS, async ($, on) => {
@@ -572,7 +574,9 @@ test('M1: more than 3 new blocked items in one pass raise one notification, take
   await world.clock.advance(5000)
   expect(world.notifies).toHaveLength(1)
   const batch = world.notifies[0]?.key ?? ''
-  expect(batch.startsWith(`blocked:${FILE}:batch:`)).toBe(true)
+  expect(batch.startsWith('blocked:')).toBe(true)
+  expect(batch.length).toBeLessThanOrEqual(64)
+  expect(ids.map(KEY)).not.toContain(batch)
   expect(world.notifies[0]?.text).toBe('5 items are blocked in proj')
   expect(world.notifies[0]?.title).toBe('Blocked in proj')
   // Each id is recorded on its own.
@@ -669,7 +673,7 @@ test('G1: a restart while a pass is under way does not start a second pass besid
   await world.clock.advance(5000)
 })
 
-test('G3: a hostile id or list path is cleaned in the key, the same for sending and taking back', { options: { notifyAwayMinutes: 0, file: '/shared/it\u200bems\u0007.json' } }, async ($, on) => {
+test('G3: a hostile id or list path never reaches the key as text (it is hashed), the same for sending and taking back', { options: { notifyAwayMinutes: 0, file: '/shared/it\u200bems\u0007.json' } }, async ($, on) => {
   const world = session(on)
   const path = '/shared/it\u200bems\u0007.json'
   world.files[path] = '[]'
@@ -679,7 +683,8 @@ test('G3: a hostile id or list path is cleaned in the key, the same for sending 
   await world.clock.advance(5000)
   const key = world.notifies[0]?.key ?? ''
   expect(key).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u)
-  expect(key).toBe('blocked:/shared/it ems .json:b x')
+  expect(key).toBe(notifyKeyOf('blocked', path, 'b\u202e\u0007x'))
+  expect(key).toMatch(/^blocked:[0-9a-z]+$/)
   world.files[path] = list(blocked('b\u202e\u0007x', { done: true }))
   await world.clock.advance(5000)
   expect(world.cancels).toEqual([key])
@@ -729,4 +734,55 @@ test('a take-back with no client to hand it to is done, not retried', ALWAYS, as
   for (let n = 0; n < 120; n++) await world.clock.advance(5000)
   expect(world.cancelCalls).toBe(1)
   expect((world.store[NOTIFIED] as Record<string, { cancelled?: boolean }>).b?.cancelled).toBe(true)
+})
+
+// 0.8.0 keyed a notification `blocked:<list>:<id>`: over 64 characters for most real paths, so the
+// host refused it and nothing was ever sent. The key is now a hash, at most 64 characters.
+const LONG = `/Users/someone/code/${'deeply-nested-folder/'.repeat(5)}project/.claude/action-items.json`
+const LONG_ID = `item-${'x'.repeat(150)}`
+
+test('a long list path and a long id: the notification goes, under a key of at most 64, and is taken back by the same key', { options: { notifyAwayMinutes: 0, file: LONG } }, async ($, on) => {
+  expect(LONG.length).toBeGreaterThan(80)
+  const world = session(on, undefined)
+  world.files[LONG] = '[]'
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.files[LONG] = list(blocked(LONG_ID))
+  await world.clock.advance(5000)
+  const key = notifyKeyOf('blocked', LONG, LONG_ID)
+  expect(key.length).toBeLessThanOrEqual(64)
+  expect(world.notifies.map(one => one.key)).toEqual([key])
+
+  world.files[LONG] = list(blocked(LONG_ID, { done: true }))
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([key])
+})
+
+test('a batch on a long path stays within 64 and is taken back by its own key', { options: { notifyAwayMinutes: 0, file: LONG } }, async ($, on) => {
+  const world = session(on, undefined)
+  world.files[LONG] = '[]'
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  const ids = ['a', 'b', 'c', 'd', LONG_ID]
+  world.files[LONG] = list(...ids.map(id => blocked(id)))
+  await world.clock.advance(5000)
+  expect(world.notifies).toHaveLength(1)
+  const batch = world.notifies[0]?.key ?? ''
+  expect(batch.length).toBeLessThanOrEqual(64)
+  world.files[LONG] = list(...ids.map(id => blocked(id, { done: true })))
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([batch])
+})
+
+test('notification keys: deterministic, distinct, at most 64 whatever the input', () => {
+  const a = notifyKeyOf('blocked', LONG, LONG_ID)
+  expect(notifyKeyOf('blocked', LONG, LONG_ID)).toBe(a)
+  expect(notifyKeyOf('blocked', LONG, `${LONG_ID}y`)).not.toBe(a)
+  expect(notifyKeyOf('blocked', `${LONG}x`, LONG_ID)).not.toBe(a)
+  // No ambiguity between the parts: (list "a:b", id "c") is not (list "a", id "b:c").
+  expect(notifyKeyOf('blocked', '/a:b', 'c')).not.toBe(notifyKeyOf('blocked', '/a', 'b:c'))
+  for (const one of [a, notifyKeyOf('blocked', `/${'z'.repeat(5000)}`, '\u202e\u0007'), notifyKeyOf('stale', LONG), notifyKeyOf('digest', LONG)]) {
+    expect(one.length).toBeLessThanOrEqual(64)
+    expect(one).toMatch(/^[a-z]+:[0-9a-z]+$/)
+  }
 })
