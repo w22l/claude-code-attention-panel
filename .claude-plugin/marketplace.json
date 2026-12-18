@@ -9,5 +9,5 @@
       "source": "./"
     }
   ],
-  "description": "The attention-panel mod for Claude Code: a side pane of the current project's action items, answered with buttons, ticks or a typed line, with delegated answers, second opinions, one view of every project's open items, and a notification when something blocked waits on you while you are away"
+  "description": "The attention-panel mod for Claude Code: a side pane of the current project's action items, answered with buttons, ticks or a typed line, with delegated answers, second opinions, one view of every project's open items, a notification when something blocked waits on you while you are away, reminders of items waiting too long, and a daily digest"
 }

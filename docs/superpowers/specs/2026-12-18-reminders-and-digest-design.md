@@ -50,7 +50,7 @@ An open item is **stale** when its age is at least `staleDays` (option; default 
 
 ### The digest (4.3)
 
-`/attention digest` opens the pane in a "Digest" view (the same way `/attention all` opens its view). For each registered project (the phase 3 registry; this project first; at most 20), over the last 24 hours (now minus 24 h):
+`/attention digest` opens the pane in a "Digest" view (the same way `/attention all` opens its view). For the projects the all-projects view shows (the phase 3 registry and its presentation rules: this project first, even before it is registered; another project whose list file does not exist is left out; at most 20), over the last 24 hours (now minus 24 h):
 
 ```
 Daily digest · Fri 18 Dec
@@ -65,6 +65,7 @@ claude-code-attention-panel
 - **Asked**: open or closed items whose `since` date is yesterday or today (a date-only `since` makes this a day-level cut). **Answered**: items whose `respondedAt` is within 24 hours; the answerer is `you` when `answeredBy` is absent, `delegate <persona>` for `delegate:<persona>`, `a rule` for `rule`. **Overturned**: entries of the project's decision log (store key `log:${root}`) with `overturned` and `overturnedAt` (the time of the overturn; `markOverturned` now stores it; an older entry without it falls back to `at`) within 24 hours, by title. **Delegate**: counts of log entries within 24 hours by outcome (runs = routes `delegate` with an outcome), and `comments asked for` = entries of route `opinion`. **Waiting longest**: the oldest open item and its age.
 - A section with nothing says `none`. Titles are cleaned and clipped to 60; each list shows at most 5 titles then `+ N more`. A project with nothing at all in the window is shown as `quiet` on one line.
 - The reads are the same bounded reads as the all-projects view (ranged, 3-second timeout, `list unreadable` on failure); the logs come from the store, no process or model runs.
+- (Integration with the final phase 3, 0.9.0.) A list that does not exist is not unreadable: another project with no list is left out (its log activity is then not shown), and this project with no list yet holds nothing, its log still counting (`quiet` when the log is quiet too). `list unreadable` is for a list that exists and cannot be read.
 - Read-only. Bottom line: `Nothing here is sent to Claude.`
 
 ### Once a day (4.3)

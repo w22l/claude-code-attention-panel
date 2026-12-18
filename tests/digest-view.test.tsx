@@ -543,3 +543,18 @@ test('this project with no list yet is drawn first, quiet rather than unreadable
   expect(all).not.toContain('list unreadable')
   await ui.unmount()
 })
+
+test('daily: this project with no list and nothing logged sends nothing and claims nothing', { options: { notifyAwayMinutes: 0 } }, async ($, on) => {
+  const world = session(on, undefined, NOW)
+  await $.session.start(START)
+  await world.clock.advance(30 * MINUTE)
+
+  expect(digestToasts(world)).toEqual([])
+  expect(digestNotifies(world)).toEqual([])
+  expect(world.store[CLAIM]).toBeUndefined()
+
+  // Its log still counts: a delegate run in the window is delivered at the next check.
+  world.store['log:/proj'] = LOG
+  await world.clock.advance(10 * MINUTE)
+  expect(digestNotifies(world).map(one => one.text)).toEqual(['0 asked, 0 answered (0 by delegates), 1 overturned'])
+})
