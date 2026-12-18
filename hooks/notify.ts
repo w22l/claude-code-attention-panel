@@ -16,6 +16,11 @@ const MAX_SINGLE = 3
 // The longest a blocked item waits on the router with delegation on: the delegate's default time
 // limit. A classifier that never answers, or a long queue of delegate runs, cannot hold it longer.
 const HOLD_MS = 600_000
+// A take-back that throws is tried again at most this many times in all, at least RETRY_MS apart;
+// then the entry stays marked and nothing more is tried. One that resolves, `isSent` false
+// included (no client holds notifications to take back, as in a plain terminal), is done.
+const MAX_CANCEL_TRIES = 3
+const RETRY_MS = 60_000
 // The origins of a prompt or a command that are the owner's own hand: typed at the terminal, or
 // sent from their phone or Slack. Only these may change the delegation mode.
 export const OWNER_ORIGINS = ['composer', 'bridge', 'slack-ping']
@@ -69,6 +74,8 @@ let atStart: Set<string> | undefined
 const tried = new Set<string>()
 // When this session first held each item for the router (delegation on), by id.
 const heldSince = new Map<string, number>()
+// Take-backs that threw, by notification key: how many, and when the last one did.
+const cancelFailures = new Map<string, { count: number; at: number }>()
 // One pass at a time, so a cancel cannot overtake the notification it takes back, and at most
 // one waiting behind it, so a notification that never settles cannot grow the queue.
 let pass: Promise<void> = Promise.resolve()
@@ -86,6 +93,7 @@ export function startNotify(): void {
   atStart = undefined
   tried.clear()
   heldSince.clear()
+  cancelFailures.clear()
   isOwnerTurnNext = false
   // The chain is kept, not replaced: a pass still under way finishes before the next one starts.
   pass = pass.catch(() => undefined)
@@ -155,29 +163,50 @@ export function watchActivity(on: Parameters<Register>[0], pane: string): void {
 // Takes back the notification of every announced item that is no longer open and unanswered,
 // once across the sessions: the entry is marked first, and only the session that marked it cancels.
 // An item announced in a batch takes the batch back only once none of the batch is left waiting.
-async function cancelGone($: EngineInterface, list: string, open: Set<string>): Promise<void> {
+// Whether a key that failed before may be tried now: not within RETRY_MS of its last failure.
+const isResting = (key: string, now: number): boolean => {
+  const failed = cancelFailures.get(key)
+
+  return failed !== undefined && now - failed.at < RETRY_MS
+}
+
+// A take-back that threw: counted, and true while it may still be tried again (the caller then
+// marks the entry as not taken back, for a later pass).
+const mayRetry = (key: string, now: number): boolean => {
+  const count = (cancelFailures.get(key)?.count ?? 0) + 1
+  cancelFailures.set(key, { count, at: now })
+
+  return count < MAX_CANCEL_TRIES
+}
+
+async function cancelGone($: EngineInterface, list: string, open: Set<string>, now: number): Promise<void> {
   const notified = await loadNotified($, list)
   // The ids this pass marked, by batch: a batch take-back that fails unmarks them.
   const batches = new Map<string, string[]>()
   for (const [id, entry] of notified) {
     if (entry.cancelled || open.has(id)) continue
+    if (isResting(entry.batch ?? keyOf(list, id), now)) continue
     if (!(await markCancelled($, list, id))) continue
     if (entry.batch !== undefined) {
       batches.set(entry.batch, [...(batches.get(entry.batch) ?? []), id])
       continue
     }
-    if (!(await cancelKey($, keyOf(list, id)))) await unmarkCancelled($, list, id)
+    const key = keyOf(list, id)
+    if (await cancelKey($, key)) cancelFailures.delete(key)
+    else if (mayRetry(key, now)) await unmarkCancelled($, list, id)
   }
   if (batches.size === 0) return
   const after = [...(await loadNotified($, list)).values()]
   for (const [batch, ids] of batches) {
     if (after.some(one => one.batch === batch && !one.cancelled)) continue
-    if (!(await cancelKey($, batch))) for (const id of ids) await unmarkCancelled($, list, id)
+    if (await cancelKey($, batch)) cancelFailures.delete(batch)
+    else if (mayRetry(batch, now)) for (const id of ids) await unmarkCancelled($, list, id)
   }
 }
 
-// Whether the notification was taken back. One that fails is marked as not taken back again by the
-// caller, so a later pass tries once more; one that worked is never tried again.
+// Whether the take-back is done: it resolved, whether or not a client was there to hand it to
+// (`isSent` false is nothing to take back, not a failure). Only a throw (a hook's deny, a failed
+// write) is a failure, and the caller bounds its retries.
 async function cancelKey($: EngineInterface, key: string): Promise<boolean> {
   try {
     await $.ui.cancelNotify(key)
@@ -232,7 +261,7 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
   // Only a list that was read takes notifications back: a failed read shows as a missing list.
   // Every clean read looks, so a notification another session raised, or one left from before
   // this session, is taken back too. A store that fails is looked at again on the next read.
-  if (state.error === undefined) await cancelGone($, list, unanswered).catch(() => undefined)
+  if (state.error === undefined) await cancelGone($, list, unanswered, now).catch(() => undefined)
   if (!options.isOn) return
   const candidates = open.filter(item => item.kind === 'blocked' && !item.response && !atStart?.has(item.id) && !tried.has(item.id))
   if (candidates.length === 0) return

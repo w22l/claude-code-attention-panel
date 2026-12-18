@@ -697,8 +697,36 @@ test('G6: a take-back that fails is tried again on a later pass, and made once',
   expect(world.cancels).toEqual([])
   expect((world.store[NOTIFIED] as Record<string, { cancelled?: boolean }>).b?.cancelled).toBeUndefined()
   world.isCancelFailing = false
-  await world.clock.advance(5000)
+  // Tried again no sooner than a minute after the failure.
+  await world.clock.advance(60_000)
   expect(world.cancels).toEqual([KEY('b')])
   await world.clock.advance(30_000)
   expect(world.cancels).toEqual([KEY('b')])
+})
+
+// Live check: no retry storm.
+
+test('a take-back that always fails is tried at most 3 times, then left', ALWAYS, async ($, on) => {
+  const world = session(on, '[]')
+  await $.session.start(START)
+  world.text = list(blocked('b'))
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('b')])
+  world.isCancelFailing = true
+  world.text = list(blocked('b', { done: true }))
+  for (let n = 0; n < 120; n++) await world.clock.advance(5000)
+  expect(world.cancelCalls).toBe(3)
+  expect((world.store[NOTIFIED] as Record<string, { cancelled?: boolean }>).b?.cancelled).toBe(true)
+})
+
+test('a take-back with no client to hand it to is done, not retried', ALWAYS, async ($, on) => {
+  const world = session(on, '[]')
+  world.cancelSent = false
+  await $.session.start(START)
+  world.text = list(blocked('b'))
+  await world.clock.advance(5000)
+  world.text = list(blocked('b', { done: true }))
+  for (let n = 0; n < 120; n++) await world.clock.advance(5000)
+  expect(world.cancelCalls).toBe(1)
+  expect((world.store[NOTIFIED] as Record<string, { cancelled?: boolean }>).b?.cancelled).toBe(true)
 })

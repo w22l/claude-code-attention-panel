@@ -54,6 +54,10 @@ export function session(on: On, initial?: string, now?: number) {
     isNotifyFailing: false,
     // Set, taking a notification back fails (and is not recorded in `cancels`).
     isCancelFailing: false,
+    // Every take-back asked for, failed or not.
+    cancelCalls: 0,
+    // What a take-back that does not fail answers: `isSent` false is a surface with no client to hand it to.
+    cancelSent: true,
     // Set, a notification waits for it before it is answered, as a slow channel would.
     notifyHold: undefined as Promise<void> | undefined,
     // Set, a store write to a key it says yes to fails.
@@ -129,10 +133,11 @@ export function session(on: On, initial?: string, now?: number) {
     return { value: { isSent: true as const, channel: 'client' as const } }
   })
   on('ui.cancelNotify', (_, e) => {
+    world.cancelCalls += 1
     if (world.isCancelFailing) throw new Error('cancel failed')
     world.cancels.push(e.key)
 
-    return { value: { isSent: true } }
+    return { value: { isSent: world.cancelSent } }
   })
   on('ui.status', (_, e) => {
     world.statuses.push(e.text)
