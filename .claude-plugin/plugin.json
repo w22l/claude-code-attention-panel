@@ -58,6 +58,18 @@
       "title": "Days before an item counts as waiting too long",
       "description": "Whole days an open item may wait before the pane marks it with a warning sign and the reminder counts it. 1 or more; anything else means 2",
       "default": 2
+    },
+    "digestDaily": {
+      "type": "boolean",
+      "title": "Tell me once a day that the digest is ready",
+      "description": "Once a day, from the hour below, when the last 24 hours in this project saw activity: a toast when you are at the keyboard, or one notification through your own channel when you are away. Off: nothing is sent; /attention digest still shows it",
+      "default": true
+    },
+    "digestHour": {
+      "type": "number",
+      "title": "Hour of the daily digest",
+      "description": "The local hour, 0 to 23, from which the daily digest is delivered",
+      "default": 9
     }
   },
   "author": {

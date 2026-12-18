@@ -131,6 +131,12 @@ export async function isOwnerAway($: EngineInterface): Promise<boolean> {
   return isAway(Math.max(lastActive, shared ?? -Infinity), now, options.awayMinutes)
 }
 
+// A session start is where the owner's absence is counted from, whatever the list holds: the
+// first pass seeds it only once a list can be parsed, and an unseeded clock would read as now.
+export async function noteSessionStart($: EngineInterface): Promise<void> {
+  lastActive ??= await $.clock.now()
+}
+
 // Takes back the notification of every announced item that is no longer open and unanswered,
 // once across the sessions: the entry is marked first, and only the session that marked it cancels.
 async function cancelGone($: EngineInterface, root: string, open: Set<string>): Promise<void> {

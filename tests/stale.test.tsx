@@ -11,8 +11,9 @@ const NOW = Date.parse('2026-12-18T12:00:00Z')
 const MINUTE = 60_000
 const KEY = 'stale:/proj'
 const NUDGED = 'nudged:/proj'
-const ALWAYS = { options: { notifyAwayMinutes: 0 } }
-const SOON = { options: { notifyAwayMinutes: 2 } }
+// The daily digest is off here: these tests count the stale reminder alone.
+const ALWAYS = { options: { notifyAwayMinutes: 0, digestDaily: false } }
+const SOON = { options: { notifyAwayMinutes: 2, digestDaily: false } }
 const item = (id: string, since: unknown, extra: Entry = {}): Entry => ({ id, kind: 'decision', title: `Item ${id}`, ...(since === undefined ? {} : { since }), ...extra })
 
 const texts = async (ui: Pane): Promise<string[]> => (await ui.findAll({ type: 'Text' })).map(one => one.text ?? '')
@@ -186,7 +187,7 @@ test("another session's reminder is taken back at the first list that was read",
   expect(world.cancels).toEqual([KEY])
 })
 
-test('nudgeStale off silences it', { options: { nudgeStale: false, notifyAwayMinutes: 0 } }, async ($, on) => {
+test('nudgeStale off silences it', { options: { nudgeStale: false, notifyAwayMinutes: 0, digestDaily: false } }, async ($, on) => {
   const world = session(on, list(item('a', '2026-12-10')), NOW)
   await $.session.start(START)
   await world.clock.advance(30_000)
@@ -194,7 +195,7 @@ test('nudgeStale off silences it', { options: { nudgeStale: false, notifyAwayMin
   expect(world.store[NUDGED]).toBeUndefined()
 })
 
-test('staleDays sets the threshold', { options: { staleDays: 3, notifyAwayMinutes: 0 } }, async ($, on) => {
+test('staleDays sets the threshold', { options: { staleDays: 3, notifyAwayMinutes: 0, digestDaily: false } }, async ($, on) => {
   const world = session(on, list(item('two', '2026-12-16'), item('three', '2026-12-15', { title: 'Three days' })), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
@@ -206,7 +207,7 @@ test('staleDays sets the threshold', { options: { staleDays: 3, notifyAwayMinute
   expect(all).toContain('1 waiting more than 3 days')
 })
 
-test('a staleDays below 1 means 2', { options: { staleDays: 0, notifyAwayMinutes: 0 } }, async ($, on) => {
+test('a staleDays below 1 means 2', { options: { staleDays: 0, notifyAwayMinutes: 0, digestDaily: false } }, async ($, on) => {
   const world = session(on, list(item('two', '2026-12-16')), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
@@ -265,14 +266,14 @@ test('no prompt, no list write', ALWAYS, async ($, on) => {
   expect(text).toContain('Item a')
 })
 
-test('notifyIncludeTitle off: the reminder carries no item text', { options: { notifyIncludeTitle: false, notifyAwayMinutes: 0 } }, async ($, on) => {
+test('notifyIncludeTitle off: the reminder carries no item text', { options: { notifyIncludeTitle: false, notifyAwayMinutes: 0, digestDaily: false } }, async ($, on) => {
   const world = session(on, list(item('a', '2026-12-10', { title: 'The secret plan' })), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
   expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 item has waited more than 2 days', key: KEY }])
 })
 
-test('one item and one day are said in the singular', { options: { staleDays: 1, notifyAwayMinutes: 0 } }, async ($, on) => {
+test('one item and one day are said in the singular', { options: { staleDays: 1, notifyAwayMinutes: 0, digestDaily: false } }, async ($, on) => {
   const world = session(on, list(item('a', '2026-12-17', { title: 'Yesterday' })), NOW)
   await $.session.start(START)
   await world.clock.advance(5000)
