@@ -172,7 +172,8 @@ export function session(on: On, initial?: string, now?: number) {
 
     return { value: world.text }
   })
-  on('fs.exists', (_, e) => ({ value: e.path === FILE ? world.readFailure !== undefined || (!world.isUnreadable && world.text !== undefined) : world.files[e.path] !== undefined }))
+  // Asked with `in`, so a test that counts the reads of a file (a getter on `files`) counts reads only.
+  on('fs.exists', (_, e) => ({ value: e.path === FILE ? world.readFailure !== undefined || (!world.isUnreadable && world.text !== undefined) : e.path in world.files }))
   on('fs.write', (_, e) => {
     if (world.isUnwritable) throw new Error('EACCES')
     if (e.path === FILE) world.text = e.text

@@ -1,12 +1,15 @@
 import { expect, test } from 'claude-code/testing'
 
 import { notifyText } from '../hooks/notify'
-import { ATTENTION, PANE, START, list, session } from './world'
+import type { ProcessRunResult } from 'claude-code'
+
+import { ATTENTION, FILE, PANE, START, list, saved, session } from './world'
 import type { Entry } from './world'
 
 const MINUTE = 60_000
-const KEY = (id: string) => `blocked:/proj:${id}`
-const NOTIFIED = 'notified:/proj'
+// Keyed by the list's absolute path, so projects that share one list share one record.
+const KEY = (id: string) => `blocked:${FILE}:${id}`
+const NOTIFIED = `notified:${FILE}`
 const ALWAYS = { options: { notifyAwayMinutes: 0 } }
 // Away after two minutes, so a test can walk the clock through several absences quickly.
 const SOON = { options: { notifyAwayMinutes: 2 } }
@@ -477,4 +480,149 @@ test("the notification is headed with the project's name as the view shows it", 
   world.text = list(blocked('b'))
   await world.clock.advance(5000)
   expect(world.notifies[0]?.title).toBe('Blocked in proj')
+})
+
+// Final review wave.
+
+const ran = (stdout = '', exitCode = 0): ProcessRunResult => ({ exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false })
+const QUESTION: Entry = { id: 'q', kind: 'blocked', title: 'Which database for the cache layer?', answer: { type: 'choice', options: ['Postgres', 'Redis'] } }
+
+// A world with delegation partial: the classifier waits until released, and opencode answers at once.
+function delegating(on: Parameters<typeof session>[0], mode = 'partial') {
+  const world = session(on, '[]')
+  world.store['settings:/proj'] = { mode }
+  world.exec = argv => {
+    if (argv[0] === 'cmux' && argv[1] === 'new-split') return ran('', 1)
+    if (argv[0] === 'opencode') return ran(`${JSON.stringify({ answer: 'Postgres', reasoning: 'Team standard.' })}\n`)
+    if (argv[0] === 'mkdir' || argv[0] === 'cmux' || argv[0] === 'rm') return ran()
+
+    return ran('', 1)
+  }
+  let release = () => {}
+  world.classifyHold = new Promise<void>(done => {
+    release = done
+  })
+
+  return Object.assign(world, { release: () => release() })
+}
+
+test('I2: two projects sharing one list file share one notification and one cancel', { options: { notifyAwayMinutes: 0, file: '/shared/items.json' } }, async ($, on) => {
+  const world = session(on)
+  world.files['/shared/items.json'] = '[]'
+  // The session of another project on the same list claimed it first.
+  world.store['notified:/shared/items.json'] = { b: { at: new Date(world.clock.now()).toISOString(), by: 'other-project' } }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.files['/shared/items.json'] = list(blocked('b'))
+  await world.clock.advance(5000)
+  expect(world.notifies).toEqual([])
+  world.files['/shared/items.json'] = list(blocked('b', { done: true }))
+  await world.clock.advance(10_000)
+  expect(world.cancels).toEqual(['blocked:/shared/items.json:b'])
+})
+
+test('I3: a blocked item the delegate answers never pings the owner', ALWAYS, async ($, on) => {
+  const world = delegating(on)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.text = list(QUESTION)
+  // The classifier is slow: the router has not judged the item yet.
+  await world.clock.advance(5000)
+  await world.clock.advance(5000)
+  expect(world.notifies).toEqual([])
+  world.release()
+  await world.clock.settle()
+  await world.clock.advance(5000)
+  await world.clock.advance(5000)
+  expect(saved(world)[0]?.answeredBy).toBe('delegate:generalist')
+  await world.clock.advance(30_000)
+  expect(world.notifies).toEqual([])
+})
+
+test('I3: a blocked item the router keeps for the owner pings once', ALWAYS, async ($, on) => {
+  const world = delegating(on)
+  world.label = 'unsure'
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.text = list(QUESTION)
+  await world.clock.advance(5000)
+  expect(world.notifies).toEqual([])
+  world.release()
+  await world.clock.settle()
+  await world.clock.advance(5000)
+  await world.clock.advance(30_000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('q')])
+})
+
+test('I3: with delegation off the notification goes at once, as before', ALWAYS, async ($, on) => {
+  const world = delegating(on, 'off')
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.text = list(QUESTION)
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('q')])
+})
+
+test('M1: more than 3 new blocked items in one pass raise one notification, taken back when all are answered', ALWAYS, async ($, on) => {
+  const world = session(on, '[]')
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  const ids = ['a', 'b', 'c', 'd', 'e']
+  world.text = list(...ids.map(id => blocked(id)))
+  await world.clock.advance(5000)
+  expect(world.notifies).toHaveLength(1)
+  const batch = world.notifies[0]?.key ?? ''
+  expect(batch.startsWith(`blocked:${FILE}:batch:`)).toBe(true)
+  expect(world.notifies[0]?.text).toBe('5 items are blocked in proj')
+  expect(world.notifies[0]?.title).toBe('Blocked in proj')
+  // Each id is recorded on its own.
+  expect(Object.keys(world.store[NOTIFIED] as object).sort()).toEqual(ids)
+
+  world.text = list(blocked('a', { done: true }), blocked('b', { done: true }), blocked('c', { done: true }), blocked('d', { done: true }), blocked('e'))
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([])
+  world.text = list(blocked('e', { done: true }))
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([batch])
+  await world.clock.advance(30_000)
+  expect(world.cancels).toEqual([batch])
+
+  // Three at once are still notified one by one.
+  world.text = list(blocked('x'), blocked('y'), blocked('z'))
+  await world.clock.advance(5000)
+  expect(world.notifies.slice(1).map(one => one.key)).toEqual([KEY('x'), KEY('y'), KEY('z')])
+})
+
+test('M2: an id reused a day after its notification was taken back notifies again', ALWAYS, async ($, on) => {
+  const world = session(on, '[]')
+  const old = new Date(world.clock.now() - 25 * 60 * MINUTE).toISOString()
+  const recent = new Date(world.clock.now() - 60 * MINUTE).toISOString()
+  world.store[NOTIFIED] = { b: { at: old, by: 'gone', cancelled: true }, c: { at: recent, by: 'gone', cancelled: true } }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.text = list(blocked('b'), blocked('c'))
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('b')])
+  const entries = world.store[NOTIFIED] as Record<string, { by: string; cancelled?: boolean }>
+  expect(entries.b?.by).toBe('s1')
+  expect(entries.b?.cancelled).toBeUndefined()
+  expect(entries.c?.by).toBe('gone')
+})
+
+test('M12: a second session start takes what is open then as known', ALWAYS, async ($, on) => {
+  const world = session(on, '[]')
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.text = list(blocked('b'))
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('b')])
+  // Restarted with c open: c was there at this start, and is never notified by it.
+  world.text = list(blocked('b'), blocked('c'))
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('b')])
+  world.text = list(blocked('b'), blocked('c'), blocked('d'))
+  await world.clock.advance(5000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('b'), KEY('d')])
 })

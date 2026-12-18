@@ -126,6 +126,8 @@ export type AllProjectsView = {
     open: Array<{ kind: string; title: string; age?: string }>
     moreItems: number
     isUnreadable?: true
+    // This project's own list, not made yet.
+    isMissing?: true
   }>
   moreProjects: number
 } | null

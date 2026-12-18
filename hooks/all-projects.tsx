@@ -15,9 +15,9 @@ const allView = atom({ plugin: 'attention-panel', key: 'allProjects' } as const,
 
 const BOTTOM = 'To answer, use the session in that project.'
 
-// The projects as they stand, cleaned for drawing; `current` is this session's root.
-async function snapshot($: EngineInterface, current: string): Promise<NonNullable<AllProjectsView>> {
-  const { projects, moreProjects } = await readProjects($, current)
+// The projects as they stand, cleaned for drawing; `current` is this session's root and `file` its list.
+async function snapshot($: EngineInterface, current: string, file: string): Promise<NonNullable<AllProjectsView>> {
+  const { projects, moreProjects } = await readProjects($, current, file)
 
   return {
     projects: projects.map(one => ({
@@ -27,6 +27,7 @@ async function snapshot($: EngineInterface, current: string): Promise<NonNullabl
       open: one.open,
       moreItems: one.moreItems,
       ...(one.error ? { isUnreadable: true } : {}),
+      ...(one.isMissing ? { isMissing: true } : {}),
     })),
     moreProjects,
   }
@@ -37,18 +38,18 @@ export async function closeAll($: EngineInterface): Promise<void> {
 }
 
 // Opens the view and reads the projects once; a read that fails leaves it open and empty.
-export async function openAll($: EngineInterface, current: string): Promise<void> {
+export async function openAll($: EngineInterface, current: string, file: string): Promise<void> {
   if ((await read($, allView)) === null) await update($, allView, () => ({ projects: [], moreProjects: 0 }))
-  await refreshAll($, current)
+  await refreshAll($, current, file)
 }
 
 // Reads the projects again while the view is open; nothing at all while it is closed.
 // A read that ends after the view closed does not open it again.
-export async function refreshAll($: EngineInterface, current: string): Promise<void> {
+export async function refreshAll($: EngineInterface, current: string, file: string): Promise<void> {
   if ((await read($, allView)) === null) return
   let next: NonNullable<AllProjectsView>
   try {
-    next = await snapshot($, current)
+    next = await snapshot($, current, file)
   } catch {
     return
   }
@@ -74,7 +75,7 @@ export async function drawAll($: EngineInterface, table: Table) {
               <Text bold={project.isCurrent}>{project.isCurrent ? `${project.name} (this project)` : project.name}</Text>
             </Box>
             <Box flexShrink={0}>
-              <Text dimColor>{project.isUnreadable ? 'list unreadable' : waiting(project.open.length + project.moreItems)}</Text>
+              <Text dimColor>{project.isUnreadable ? 'list unreadable' : project.isMissing ? 'nothing waiting' : waiting(project.open.length + project.moreItems)}</Text>
             </Box>
           </Box>
           {!project.isCurrent && <Text dimColor>{project.path}</Text>}

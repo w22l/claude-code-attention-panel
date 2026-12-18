@@ -16,7 +16,11 @@ export type ProjectView = {
   isCurrent: boolean
   open: ViewItem[]
   moreItems: number
+  // The list exists but cannot be read as one (invalid, too big, a directory, too slow).
   error?: 'unreadable'
+  // This session's own list, not made yet: nothing is waiting. Only ever on the current project;
+  // another project whose list does not exist is left out.
+  isMissing?: true
 }
 
 export const MAX_PROJECTS = 50
@@ -37,6 +41,8 @@ const MAX_DISPLAY_PATH = 120
 const READ_MS = 3000
 const MAX_KIND = 20
 const KEEP_NOTIFIED = 200
+// A notification taken back this long ago no longer stops its id from being notified again.
+const REUSE_MS = 86_400_000
 // A list bigger than this is not read: it is no list this mod's tool wrote.
 const MAX_LIST = 2_000_000
 const DEFAULT_AWAY = 10
@@ -120,15 +126,49 @@ export async function registerProject($: EngineInterface, root: string, file: st
   })
 }
 
+// One call in flight per key: a pass that finds one under way waits on it rather than start
+// another, so a disk that never answers holds one read per file, not one every 5 seconds.
+const inFlight = new Map<string, Promise<unknown>>()
+
+function once<T>(key: string, job: () => Promise<T>): Promise<T> {
+  const was = inFlight.get(key)
+  if (was) return was as Promise<T>
+  const run = job()
+  inFlight.set(key, run)
+  void run.then(
+    () => inFlight.delete(key),
+    () => inFlight.delete(key),
+  )
+
+  return run
+}
+
+// `work` raced against READ_MS: what it gives, or `late` when it is slower; its timer is always cancelled.
+async function timed<T>($: EngineInterface, work: Promise<T>, late: T): Promise<T> {
+  let timer: { cancel: () => void } | undefined
+  const slow = new Promise<T>(resolve => {
+    timer = $.clock.after(READ_MS, () => resolve(late))
+  })
+  try {
+    return await Promise.race([work, slow])
+  } finally {
+    timer?.cancel()
+  }
+}
+
+// Whether a list file is not there. A check that fails or is slow counts as there: the read then
+// says whether it can be read.
+function isMissing($: EngineInterface, file: string): Promise<boolean> {
+  const check = once(`exists:${file}`, async () => !(await $.fs.exists(file))).catch(() => false)
+
+  return timed($, check, false)
+}
+
 // What a project's list holds that is still open, or undefined when it cannot be read as a list
 // (or does not answer in READ_MS). The read is by range, which rejects a directory or a device
 // and takes at most MAX_LIST + 1 bytes.
-async function openItems($: EngineInterface, file: string): Promise<ReturnType<typeof parse>['items'] | undefined> {
-  let timer: { cancel: () => void } | undefined
-  const late = new Promise<undefined>(resolve => {
-    timer = $.clock.after(READ_MS, () => resolve(undefined))
-  })
-  const read = (async () => {
+function openItems($: EngineInterface, file: string): Promise<ReturnType<typeof parse>['items'] | undefined> {
+  const read = once(`read:${file}`, async () => {
     const text = String(await $.fs.read(file, { length: MAX_LIST + 1 }))
     if (text.length > MAX_LIST) return undefined
     const { items, skipped } = parse(text)
@@ -136,12 +176,9 @@ async function openItems($: EngineInterface, file: string): Promise<ReturnType<t
     if (items.length === 0 && skipped > 0) return undefined
 
     return items.filter(isOpen)
-  })().catch(() => undefined)
-  try {
-    return await Promise.race([read, late])
-  } finally {
-    timer?.cancel()
-  }
+  }).catch(() => undefined)
+
+  return timed($, read, undefined)
 }
 
 export const nameOf = (root: string): string => {
@@ -166,18 +203,33 @@ function arranged(all: Map<string, ProjectEntry>, current: string): Array<{ root
     .map(({ root, file, isCurrent }) => ({ root, file, isCurrent }))
 }
 
+// The projects in order, without those whose list does not exist (they take no read slot);
+// the current one stays, marked missing when its list is not there.
+async function present($: EngineInterface, order: ReturnType<typeof arranged>): Promise<Array<ReturnType<typeof arranged>[number] & { isMissing: boolean }>> {
+  const marked = await Promise.all(order.map(async one => ({ ...one, isMissing: await isMissing($, one.file) })))
+
+  return marked.filter(one => one.isCurrent || !one.isMissing)
+}
+
 // The projects as the pane draws them: at most VIEW_PROJECTS, read at the same time, each
-// read caught on its own so one bad list does not blank the others.
-export async function readProjects($: EngineInterface, current: string): Promise<{ projects: ProjectView[]; moreProjects: number }> {
+// read caught on its own so one bad list does not blank the others. `currentFile`, the list this
+// session reads, puts this project first even before it is registered.
+export async function readProjects($: EngineInterface, current: string, currentFile?: string): Promise<{ projects: ProjectView[]; moreProjects: number }> {
   const [all, now] = await Promise.all([loadProjects($), $.clock.now()])
-  const order = arranged(all, current)
+  if (currentFile !== undefined && isPath(current) && isPath(currentFile) && ![...all].some(([root, entry]) => root === current || entry.file === currentFile)) {
+    all.set(current, { file: currentFile, at: new Date(now).toISOString() })
+  }
+  const order = await present($, arranged(all, current))
   const shown = order.slice(0, VIEW_PROJECTS)
   const projects = await Promise.all(
-    shown.map(async ({ root, file, isCurrent }): Promise<ProjectView> => {
+    shown.map(async ({ root, file, isCurrent, isMissing: isGone }): Promise<ProjectView> => {
       const name = nameOf(root)
       const base = { root, name, display: { name, path: clip(cleanText(root), MAX_DISPLAY_PATH) }, file, isCurrent }
-      const items = await openItems($, file)
-      if (!items) return { ...base, open: [], moreItems: 0, error: 'unreadable' }
+      if (isGone) return { ...base, open: [], moreItems: 0, isMissing: true }
+      const found = await openItems($, file)
+      if (!found) return { ...base, open: [], moreItems: 0, error: 'unreadable' }
+      // Blocked items first, then the order of the file, as the pane lists them.
+      const items = [...found.filter(one => one.kind === 'blocked'), ...found.filter(one => one.kind !== 'blocked')]
       const open = items.slice(0, VIEW_ITEMS).map((one): ViewItem => {
         const age = ageOf(one.since, now)
 
@@ -197,26 +249,30 @@ export async function readProjects($: EngineInterface, current: string): Promise
 export async function countOthers($: EngineInterface, current: string): Promise<number> {
   const all = await loadProjects($)
   // The same projects the view reads, no more.
-  const others = arranged(all, current).slice(0, VIEW_PROJECTS).filter(one => !one.isCurrent)
+  const others = (await present($, arranged(all, current))).slice(0, VIEW_PROJECTS).filter(one => !one.isCurrent)
   const counts = await Promise.all(others.map(async ({ file }) => (await openItems($, file))?.length ?? 0))
 
   return counts.reduce((sum, count) => sum + count, 0)
 }
 
-type Notified = { at: string; by: string; cancelled?: true }
+// `batch` is the key of the one notification that announced several items at once.
+type Notified = { at: string; by: string; cancelled?: true; batch?: string }
 
-const notifiedKey = (root: string) => `notified:${root}`
+// Keyed by the list's absolute path: projects that share one list share one record.
+const notifiedKey = (list: string) => `notified:${list}`
+const MAX_BATCH = 700
 
 // Which items were announced, and whether the notification was taken back. Entries not whole are dropped.
-export async function loadNotified($: EngineInterface, root: string): Promise<Map<string, Notified>> {
-  const raw: unknown = await $.store.get(notifiedKey(root))
+export async function loadNotified($: EngineInterface, list: string): Promise<Map<string, Notified>> {
+  const raw: unknown = await $.store.get(notifiedKey(list))
   const kept = new Map<string, Notified>()
   if (!isObject(raw)) return kept
   for (const id in raw) {
     if (!Object.prototype.hasOwnProperty.call(raw, id)) continue
     const entry = raw[id]
     if (id === '' || id.length > MAX_ID || !isObject(entry) || !isTime(entry.at) || typeof entry.by !== 'string' || entry.by.length > MAX_BY) continue
-    kept.set(id, { at: entry.at, by: entry.by, ...(entry.cancelled === true ? { cancelled: true as const } : {}) })
+    const batch = typeof entry.batch === 'string' && entry.batch !== '' && entry.batch.length <= MAX_BATCH ? { batch: entry.batch } : {}
+    kept.set(id, { at: entry.at, by: entry.by, ...(entry.cancelled === true ? { cancelled: true as const } : {}), ...batch })
   }
 
   return kept
@@ -232,32 +288,49 @@ function newest(all: Map<string, Notified>, keep: string): Record<string, Notifi
 }
 
 // Claims the announcement of an item, reads the claim back and says whether it is this
-// session's: true once per (root, id) among the callers that share the store.
-export async function takeNotified($: EngineInterface, root: string, id: string): Promise<boolean> {
-  if (!isPath(root) || id === '' || id.length > MAX_ID) return false
+// session's: true once per (list, id) among the callers that share the store. An id whose
+// notification was taken back over a day ago may be claimed again (an id reused for a new item).
+export async function takeNotified($: EngineInterface, list: string, id: string): Promise<boolean> {
+  if (!isPath(list) || id === '' || id.length > MAX_ID) return false
   const [me, now] = await Promise.all([$.session.id(), $.clock.now()])
   const by = String(me).slice(0, MAX_BY)
+  const at = new Date(now).toISOString()
 
   return serial(async () => {
-    const all = await loadNotified($, root)
-    if (all.has(id)) return false
-    all.set(id, { at: new Date(now).toISOString(), by })
-    await $.store.set(notifiedKey(root), newest(all, id))
+    const all = await loadNotified($, list)
+    const was = all.get(id)
+    if (was && !(was.cancelled && now - time(was.at) > REUSE_MS)) return false
+    all.set(id, { at, by })
+    await $.store.set(notifiedKey(list), newest(all, id))
+    const back = (await loadNotified($, list)).get(id)
 
-    return (await loadNotified($, root)).get(id)?.by === by
+    return back?.by === by && back.at === at && !back.cancelled
+  })
+}
+
+// Notes on each of `ids` (this session's claims) the key of the one notification that announced them together.
+export async function markBatch($: EngineInterface, list: string, ids: string[], batch: string): Promise<void> {
+  if (!isPath(list) || batch === '' || batch.length > MAX_BATCH) return
+  await serial(async () => {
+    const all = await loadNotified($, list)
+    for (const id of ids) {
+      const one = all.get(id)
+      if (one) all.set(id, { ...one, batch })
+    }
+    await $.store.set(notifiedKey(list), newest(all, ids[0] ?? ''))
   })
 }
 
 // The notification was taken back: true the first time only, and only for an item that was announced.
-export async function markCancelled($: EngineInterface, root: string, id: string): Promise<boolean> {
-  if (!isPath(root) || id === '' || id.length > MAX_ID) return false
+export async function markCancelled($: EngineInterface, list: string, id: string): Promise<boolean> {
+  if (!isPath(list) || id === '' || id.length > MAX_ID) return false
 
   return serial(async () => {
-    const all = await loadNotified($, root)
+    const all = await loadNotified($, list)
     const one = all.get(id)
     if (!one || one.cancelled) return false
     all.set(id, { ...one, cancelled: true })
-    await $.store.set(notifiedKey(root), newest(all, id))
+    await $.store.set(notifiedKey(list), newest(all, id))
 
     return true
   })

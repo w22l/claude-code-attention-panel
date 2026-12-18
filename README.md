@@ -521,18 +521,26 @@ Each run is logged. `/attention log` shows it as an `opinion` entry with the tim
 
 ```
 All projects
-claude-code-attention-panel (this project)   2 waiting
-  1. decision  Which database for the cache?  2d
-  2. blocked  Need the production password  5h
-payments-api                                 1 waiting
-  /Users/you/code/payments-api
-  1. sign-off  Approve the release notes  1d
-old-site                                     list unreadable
+
+claude-code-attention-panel (this project)  2 waiting
+1. blocked  Need the production password  today
+2. decision  Which database for the cache?  2d
+
+payments-api  1 waiting
+/Users/you/code/payments-api
+1. sign-off  Approve the release notes  1d
+
+old-site  list unreadable
+/Users/you/code/old-site
+
+[ Close ]
+To answer, use the session in that project.
 ```
 
-- Each project shows its folder's name, then its open items: the kind, the title (clipped to 60 characters) and how long it has waited. At most 5 items a project, then `+ N more`. Other projects also show their path.
+- Each project shows its folder's name, then its open items: the kind, the title (clipped to 60 characters) and how long it has waited (`today`, `3d`, `2w`). Blocked items come first, then the order of the file. At most 5 items a project, then `+ N more`. Other projects also show their path.
 - At most 20 projects are read; the rest are summarised as `+ N more projects`.
-- A list that is missing, is not valid, is too big or does not answer within three seconds shows `list unreadable` for that project. The others still draw.
+- A list that exists but is not valid, is too big, is a folder, or does not answer within three seconds shows `list unreadable` for that project. The others still draw.
+- A list that does not exist yet is not an error. For the project you are in, the view says `nothing waiting`. Another project whose list does not exist is left out of the view and of the count, and takes none of the 20 places. A disk that never answers is read once, not again every five seconds: later reads wait on that one.
 - While the view is open, the lists are read again every five seconds. Nothing is read for it while it is closed.
 - It is read-only. There are no buttons on the items, and nothing is written to any list. At the bottom it says `To answer, use the session in that project.` An answer reaches Claude through the session that asked, so answering happens there.
 - **Close** returns you to the list, and running `/attention`, `/attention log` or `/attention setup` replaces the view.
@@ -541,7 +549,7 @@ The status line adds ` · N in other projects` when open items wait elsewhere, f
 
 ### Which projects it knows
 
-The mod keeps a list of projects in its store (the `projects` key). A session adds its own project when it starts, with the project root and the absolute path of its list, and again only when the stored time is over an hour old or the list's path changed. The root is the main checkout when you are in a git worktree, as for the list. So a project appears in the view after you have opened a session in it with this version, and not before.
+The mod keeps a list of projects in its store (the `projects` key). A session adds its own project once its list exists (at the start, or within five seconds of Claude creating the list), with the project root and the absolute path of its list, and again only when the stored time is over an hour old or the list's path changed. The root is the main checkout when you are in a git worktree, as for the list. So a project appears in the view after you have opened a session in it with this version and it has a list, and not before.
 
 - At most 50 projects are kept. Adding one past that drops the one seen longest ago.
 - A project not seen for 90 days is dropped the next time any session writes the list of projects.
@@ -554,13 +562,15 @@ The registry (`projects`), the record of notified items and the activity time li
 
 ## Notifications
 
-When an item of kind `blocked` appears and you are away, the mod raises one notification: **Blocked in <project>**, with the item's title as its text. Nothing else notifies: not decisions, sign-offs or reviews.
+When an item of kind `blocked` is still open and unanswered once you are away, the mod raises one notification: **Blocked in <project>**, with the item's title as its text. Nothing else notifies: not decisions, sign-offs or reviews.
 
-- **Once for each item.** It is not raised again, even in another session.
+- **Once for each item.** It is not raised again, even in another session, or in a session of another project that shares the same list file (the record is kept per list file). An id that comes back as a new item more than a day after its notification was taken back can notify again.
+- **One for many.** When more than three new blocked items would notify at once, one notification says `N items are blocked in <project>`. It is taken back once none of them is still waiting.
+- **Not before the delegate.** With delegation partial or full, a blocked item waits until the router has judged it: if the delegate answers it, you are not notified; if it is kept for you (or the delegate fails or escalates), you are, once.
 - **Only when you are away.** You are away when you have done nothing for 10 minutes (the `notifyAwayMinutes` option). What counts as activity is what you do yourself: a prompt or a command you send (from the terminal, Remote Control or a Slack ping), the turn it starts, and a press, a submitted field or a move of the keyboard in the pane. Typing in a field does not count, until you submit it. Prompts sent by plugins, scripts, delegates, the mod itself, a `/loop` or other sessions do not count: they would keep you "active" exactly while Claude works on without you.
 - **Shared across sessions.** Activity in one session counts for all of them (it is written to the mod's store at most once a minute), so being busy in one project does not make you away in another.
 - **Only for what appears while a session runs.** Items already open when a session starts are never notified by it, and a session that starts later does the same. A list that does not exist yet starts empty, so its first items can notify.
-- **Taken back when answered.** When the item is answered, closed or removed, the notification is cancelled. Any session on the project can do it, and only once.
+- **Taken back when answered, where the channel supports it.** When the item is answered, closed or removed, the notification is cancelled. Any session on the project can do it, and only once. A channel that cannot take a notification back (a plain terminal bell, for example) leaves it where it is.
 - A notification that fails to send is not tried again.
 
 Three options, in the plugin's settings:
@@ -569,7 +579,7 @@ Three options, in the plugin's settings:
 |---|---|---|
 | `notifyBlocked` | on | Off: nothing is notified |
 | `notifyAwayMinutes` | 10 | Minutes without activity before you count as away. `0` means always away, which is useful for trying it. A value that is not a number, or is negative, means 10 |
-| `notifyIncludeTitle` | on | Off: the notification says `An item is blocked and waiting on you.` and nothing of the item, so nothing shows on a locked screen |
+| `notifyIncludeTitle` | on | Off: the notification says `An item is blocked and waiting on you.` and nothing of the item's title. Its heading, `Blocked in <folder name>`, still shows, on a locked screen too |
 
 The notification goes through the channel Claude Code uses for your own notifications, so where it lands (desktop, phone) is decided there, not by this mod. The item's title is cleaned of control and invisible characters and clipped to 120 characters first.
 
@@ -615,9 +625,9 @@ Limits to know about:
 - At every session start, whatever the mode, it removes run folders under `~/.claude/attention-panel/runs/` older than 7 days, and it lists the keys of its own store and drops the log, verdicts, lock and second opinions of any other project untouched for 30 days. Settings are kept.
 - It makes no network requests itself. With delegation on, or when you ask for a second opinion, the persona's model may: see [Delegated answers](#delegated-answers) and [Second opinion](#second-opinion).
 - It keeps what you have begun and not sent (ticks, an open reply field) in the session's memory, not in the file.
-- It keeps a registry of the projects you have used it in under the store key `projects` (the root and list path of each, and when last seen; at most 50, none older than 90 days), and a record of the notifications it has raised for each project under `notified:<project root>` (the item ids, when, by which session, and whether it was taken back; the newest 200). It keeps the time you were last active under `active`.
-- When you run `/attention all`, and every minute for the status line count, it reads the list files of the other registered projects (at most 20), read-only. It writes to none of them and tells Claude nothing. It shows only each item's kind, title and age.
-- When a blocked item appears and you are away, it raises a notification through your own notification channel, and cancels it when the item is answered. It sends Claude nothing and writes nothing to the list.
+- It keeps a registry of the projects you have used it in under the store key `projects` (the root and list path of each, and when last seen; at most 50, none older than 90 days), and a record of the notifications it has raised for each list under `notified:<list file>` (the item ids, when, by which session, whether it was taken back, and the batch it was announced in; the newest 200 a list). These records are not swept automatically; they are small and bounded. To clear one, close Claude Code and delete its key from the mod's store file. It keeps the time you were last active under `active`.
+- When you run `/attention all`, and every minute for the status line count, it checks which registered list files exist and reads those of the other registered projects (at most 20), read-only. It writes to none of them and tells Claude nothing. It shows only each item's kind, title and age.
+- When a blocked item is still open and unanswered once you are away, it raises a notification through your own notification channel, and cancels it when the item is answered, where the channel supports that. It sends Claude nothing and writes nothing to the list.
 - It registers one command (`/attention`), one pane and two tools.
 
 The mod is a few files in [`hooks/`](hooks/): `register.tsx` holds the hooks and the pane. Read them before installing.

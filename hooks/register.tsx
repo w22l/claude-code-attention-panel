@@ -4,10 +4,10 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { ActionItem, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, ageOf, clean, formatOf, isEntry, isOpen, parse, readAnswer, text } from './format'
 import { markOverturned } from './log'
-import { OWNER_ORIGINS, configureNotify, kickNotify, noteActivity, noteTurn, watchActivity } from './notify'
+import { OWNER_ORIGINS, configureNotify, kickNotify, noteActivity, noteTurn, startNotify, watchActivity } from './notify'
 import { hash } from './opinion'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
-import { type By, type RouterDeps, changeDelegation, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
+import { type By, type RouterDeps, changeDelegation, isOwnersNow, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
 import { closeAll, drawAll, openAll, refreshAll } from './all-projects'
 import { countOthers, loadProjects, registerProject } from './projects'
 import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
@@ -189,7 +189,10 @@ function statusOf(waiting: number): string | undefined {
 // registry itself is written at most once an hour. A store that fails changes nothing here.
 async function registerHere($: EngineInterface, file: string): Promise<void> {
   try {
-    await registerProject($, await projectRoot($), await sourceOf($, file))
+    const source = await sourceOf($, file)
+    // A project is registered once its list exists: until then it has nothing to show elsewhere.
+    if (!(await $.fs.exists(source))) return
+    await registerProject($, await projectRoot($), source)
   } catch {
     // the next refresh says it again
   }
@@ -222,7 +225,7 @@ async function refreshProjects($: EngineInterface, file: string): Promise<void> 
   await Promise.all([
     registerHere($, file),
     projectRoot($)
-      .then(here => refreshAll($, here))
+      .then(async here => refreshAll($, here, await sourceOf($, file)))
       .catch(() => undefined),
     countElsewhere($, file).catch(() => undefined),
   ])
@@ -308,7 +311,13 @@ async function refresh($: EngineInterface, file: string): Promise<void> {
     await reload($, file)
   } finally {
     kickRouting()
-    kickNotify($, { root: () => projectRoot($), board: () => read($, board), isThere: () => sourceOf($, file).then(source => $.fs.exists(source)) })
+    kickNotify($, {
+      root: () => projectRoot($),
+      file: () => sourceOf($, file),
+      board: () => read($, board),
+      isThere: () => sourceOf($, file).then(source => $.fs.exists(source)),
+      isOwners: item => projectRoot($).then(here => isOwnersNow($, here, item)),
+    })
   }
 }
 
@@ -891,6 +900,7 @@ export const register: Register = (on, options) => {
     // before any routing pass can judge them. Nothing here is waited for.
     startRouting($, routerDeps($, file, isTelling))
     startSetup($)
+    startNotify()
     others = 0
     othersAt = undefined
     // The start waits for the first read, but not for long: a slow disk or a
@@ -1013,7 +1023,7 @@ export const register: Register = (on, options) => {
       await closeViews($)
       // Registered first, so this project is among those read even on a session's first minute.
       await registerHere($, file)
-      await openAll($, await projectRoot($))
+      await openAll($, await projectRoot($), await sourceOf($, file))
       await $.ui.open({ id: PANE, title: TITLE })
 
       return { text: 'All projects opened in the attention pane.' }

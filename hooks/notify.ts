@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { ActionItem } from '../types'
 import { isOpen } from './format'
-import { awayMinutesOf, cleanText, clip, isAway, lastActiveShared, loadNotified, markCancelled, nameOf, noteActive, takeNotified } from './projects'
+import { awayMinutesOf, cleanText, clip, isAway, lastActiveShared, loadNotified, markBatch, markCancelled, nameOf, noteActive, takeNotified } from './projects'
 
 // A native notification when a blocked item appears and the owner is away, taken back
 // once the item is answered. Nothing here writes the list or sends Claude a prompt:
@@ -11,6 +11,8 @@ import { awayMinutesOf, cleanText, clip, isAway, lastActiveShared, loadNotified,
 const MAX_TEXT = 120
 const MAX_NAME = 60
 const FIXED = 'An item is blocked and waiting on you.'
+// More new blocked items than this in one pass are announced in one notification.
+const MAX_SINGLE = 3
 // The origins of a prompt or a command that are the owner's own hand: typed at the terminal, or
 // sent from their phone or Slack. Only these may change the delegation mode.
 export const OWNER_ORIGINS = ['composer', 'bridge', 'slack-ping']
@@ -36,14 +38,19 @@ export function notifyText(project: string, title: string, includeTitle: boolean
   return { title: clip(`Blocked in ${name}`, MAX_TEXT), text: said === '' ? FIXED : said }
 }
 
-const keyOf = (root: string, id: string): string => `blocked:${root}:${id}`
+// Keyed by the list's absolute path, the same for every session and project that reads that list.
+const keyOf = (list: string, id: string): string => `blocked:${list}:${id}`
 
-// What a pass needs of the mod: the project, the list as the pane last read it, and whether the
-// list file is there (a failed read and a missing file look the same on the board).
+// What a pass needs of the mod: the project, the list's absolute path, the list as the pane last
+// read it, whether the list file is there (a failed read and a missing file look the same on the
+// board), and whether an open item is the owner's to hear of now: with delegation on, only once
+// the router has kept it for them.
 export type NotifyDeps = {
   root: () => Promise<string>
+  file: () => Promise<string>
   board: () => Promise<{ items: ActionItem[]; error?: string }>
   isThere: () => Promise<boolean>
+  isOwners: (item: ActionItem) => Promise<boolean>
 }
 
 let options: NotifyOptions = notifyOptionsOf({})
@@ -61,6 +68,18 @@ let isPassQueued = false
 
 export function configureNotify(given: Record<string, unknown>): void {
   options = notifyOptionsOf(given)
+}
+
+// A session started (again): what it knows of the list, of the owner and of its claims starts
+// over, as the routing does. A pass still under way finishes; none waits behind it.
+export function startNotify(): void {
+  lastActive = undefined
+  sharedAt = undefined
+  atStart = undefined
+  tried.clear()
+  isOwnerTurnNext = false
+  pass = Promise.resolve()
+  isPassQueued = false
 }
 
 // The owner did something: kept here, and shared with the other sessions at most once a minute.
@@ -125,26 +144,63 @@ export function watchActivity(on: Parameters<Register>[0], pane: string): void {
 
 // Takes back the notification of every announced item that is no longer open and unanswered,
 // once across the sessions: the entry is marked first, and only the session that marked it cancels.
-async function cancelGone($: EngineInterface, root: string, open: Set<string>): Promise<void> {
-  const notified = await loadNotified($, root)
+// An item announced in a batch takes the batch back only once none of the batch is left waiting.
+async function cancelGone($: EngineInterface, list: string, open: Set<string>): Promise<void> {
+  const notified = await loadNotified($, list)
+  const batches = new Set<string>()
   for (const [id, entry] of notified) {
     if (entry.cancelled || open.has(id)) continue
-    if (!(await markCancelled($, root, id))) continue
-    try {
-      await $.ui.cancelNotify(keyOf(root, id))
-    } catch {
-      // A cancel that fails leaves the notification up; the entry stays marked.
+    if (!(await markCancelled($, list, id))) continue
+    if (entry.batch !== undefined) {
+      batches.add(entry.batch)
+      continue
     }
+    await cancelKey($, keyOf(list, id))
   }
+  if (batches.size === 0) return
+  const after = [...(await loadNotified($, list)).values()]
+  for (const batch of batches) if (!after.some(one => one.batch === batch && !one.cancelled)) await cancelKey($, batch)
+}
+
+async function cancelKey($: EngineInterface, key: string): Promise<void> {
+  try {
+    await $.ui.cancelNotify(key)
+  } catch {
+    // A cancel that fails leaves the notification up; the entry stays marked.
+  }
+}
+
+async function send($: EngineInterface, said: { title: string; text: string }, key: string): Promise<void> {
+  try {
+    await $.ui.notify(said.text, { title: said.title, key })
+  } catch {
+    // Swallowed: the ids stay claimed, so a failing channel is not tried again every pass.
+  }
+}
+
+// The claim is in the store, and read back as this session's, before any notification goes.
+// A claim the store could not take is tried again on the next pass; any other is tried once.
+async function claim($: EngineInterface, list: string, item: ActionItem): Promise<boolean> {
+  let isMine: boolean
+  try {
+    isMine = await takeNotified($, list, item.id)
+  } catch {
+    return false
+  }
+  tried.add(item.id)
+
+  return isMine
 }
 
 async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
   const state = await deps.board()
   // A list that could not be parsed says nothing about what is open.
   if (state.error === 'invalid') return
-  const [root, now] = await Promise.all([deps.root(), $.clock.now()])
+  const [root, list, now] = await Promise.all([deps.root(), deps.file(), $.clock.now()])
   const open = state.items.filter(isOpen)
   const unanswered = new Set(open.filter(item => !item.response).map(item => item.id))
+  // An id no longer waiting may come back as a new item: it is tried again then (the record decides).
+  if (state.error === undefined) for (const id of tried) if (!unanswered.has(id)) tried.delete(id)
   if (atStart === undefined) {
     // A list that is there but could not be read says nothing about what was open at the start;
     // one that does not exist yet starts empty, so its first items can notify.
@@ -155,31 +211,39 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
   // Only a list that was read takes notifications back: a failed read shows as a missing list.
   // Every clean read looks, so a notification another session raised, or one left from before
   // this session, is taken back too. A store that fails is looked at again on the next read.
-  if (state.error === undefined) await cancelGone($, root, unanswered).catch(() => undefined)
+  if (state.error === undefined) await cancelGone($, list, unanswered).catch(() => undefined)
   if (!options.isOn) return
-  const fresh = open.filter(item => item.kind === 'blocked' && !item.response && !atStart?.has(item.id) && !tried.has(item.id))
-  if (fresh.length === 0) return
+  const candidates = open.filter(item => item.kind === 'blocked' && !item.response && !atStart?.has(item.id) && !tried.has(item.id))
+  if (candidates.length === 0) return
   const shared = await lastActiveShared($)
   const last = Math.max(lastActive ?? now, shared ?? -Infinity)
   if (!isAway(last, now, options.awayMinutes)) return
-  for (const item of fresh) {
-    // The claim is in the store, and read back as this session's, before the notification goes.
-    // A claim the store could not take is tried again on the next pass.
-    let isMine: boolean
-    try {
-      isMine = await takeNotified($, root, item.id)
-    } catch {
-      continue
-    }
-    tried.add(item.id)
-    if (!isMine) continue
-    const said = notifyText(nameOf(root), item.title, options.includeTitle)
-    try {
-      await $.ui.notify(said.text, { title: said.title, key: keyOf(root, item.id) })
-    } catch {
-      // Swallowed: the id stays claimed, so a failing channel is not tried again every pass.
-    }
+  // An item the router may still give the delegate waits; it is looked at again on the next pass.
+  const fresh: ActionItem[] = []
+  for (const item of candidates) if (await deps.isOwners(item).catch(() => false)) fresh.push(item)
+  const name = nameOf(root)
+  // A few are claimed and announced one at a time, each claim landing before its notification.
+  if (fresh.length <= MAX_SINGLE) {
+    for (const item of fresh) if (await claim($, list, item)) await send($, notifyText(name, item.title, options.includeTitle), keyOf(list, item.id))
+
+    return
   }
+  const mine: ActionItem[] = []
+  for (const item of fresh) if (await claim($, list, item)) mine.push(item)
+  if (mine.length > MAX_SINGLE) {
+    const batch = `blocked:${list}:batch:${now}`
+    const isNoted = await markBatch($, list, mine.map(item => item.id), batch).then(
+      () => true,
+      () => false,
+    )
+    if (isNoted) {
+      const said = notifyText(name, '', false)
+
+      return send($, { title: said.title, text: `${mine.length} items are blocked in ${clip(cleanText(name), MAX_NAME)}` }, batch)
+    }
+    // Not noted on the items, a batch could never be taken back: each is announced on its own.
+  }
+  for (const item of mine) await send($, notifyText(name, item.title, options.includeTitle), keyOf(list, item.id))
 }
 
 // Run after every read of the list; never waited for, and never throws.
