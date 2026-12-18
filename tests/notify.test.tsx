@@ -626,3 +626,20 @@ test('M12: a second session start takes what is open then as known', ALWAYS, asy
   await world.clock.advance(5000)
   expect(world.notifies.map(one => one.key)).toEqual([KEY('b'), KEY('d')])
 })
+
+// Final wave, round 2.
+
+test('H1: a held item is announced once the hold has lasted 10 minutes, even if the router never answers', ALWAYS, async ($, on) => {
+  const world = delegating(on)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.text = list(QUESTION)
+  // The classifier never answers: the router never judges the item.
+  await world.clock.advance(5000)
+  await world.clock.advance(590_000)
+  expect(world.notifies).toEqual([])
+  await world.clock.advance(15_000)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY('q')])
+  await world.clock.advance(60_000)
+  expect(world.notifies).toHaveLength(1)
+})

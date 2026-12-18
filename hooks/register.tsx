@@ -9,7 +9,7 @@ import { hash } from './opinion'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
 import { type By, type RouterDeps, changeDelegation, isOwnersNow, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
 import { closeAll, drawAll, openAll, refreshAll } from './all-projects'
-import { countOthers, loadProjects, registerProject } from './projects'
+import { countOthers, isMissing, loadProjects, registerProject } from './projects'
 import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
 
 const PANE = 'attention'
@@ -191,7 +191,8 @@ async function registerHere($: EngineInterface, file: string): Promise<void> {
   try {
     const source = await sourceOf($, file)
     // A project is registered once its list exists: until then it has nothing to show elsewhere.
-    if (!(await $.fs.exists(source))) return
+    // Bounded: a disk that never answers counts as the list being there (the view then shows it unreadable).
+    if (await isMissing($, source)) return
     await registerProject($, await projectRoot($), source)
   } catch {
     // the next refresh says it again

@@ -335,3 +335,16 @@ test('I1: a list never created: this project says nothing waiting, others are le
   await world.clock.advance(5000)
   expect((world.store.projects as Record<string, { file: string }>)['/proj']?.file).toBe(FILE)
 })
+
+test('H2: /attention all answers though checking that the list exists never does', async ($, on) => {
+  const world = world0(on)
+  await $.session.start(START)
+  await world.clock.settle()
+  world.existsHold = new Promise<void>(() => undefined)
+  let said: { text?: string } | undefined
+  void $.command.run(run('all')).then(one => {
+    said = one
+  })
+  for (let n = 0; n < 4 && said === undefined; n++) await world.clock.advance(3000)
+  expect(said?.text).toBe('All projects opened in the attention pane.')
+})

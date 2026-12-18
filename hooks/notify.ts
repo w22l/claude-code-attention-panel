@@ -13,6 +13,9 @@ const MAX_NAME = 60
 const FIXED = 'An item is blocked and waiting on you.'
 // More new blocked items than this in one pass are announced in one notification.
 const MAX_SINGLE = 3
+// The longest a blocked item waits on the router with delegation on: the delegate's default time
+// limit. A classifier that never answers, or a long queue of delegate runs, cannot hold it longer.
+const HOLD_MS = 600_000
 // The origins of a prompt or a command that are the owner's own hand: typed at the terminal, or
 // sent from their phone or Slack. Only these may change the delegation mode.
 export const OWNER_ORIGINS = ['composer', 'bridge', 'slack-ping']
@@ -61,6 +64,8 @@ let sharedAt: number | undefined
 let atStart: Set<string> | undefined
 // The ids this session has tried to claim: each is tried once.
 const tried = new Set<string>()
+// When this session first held each item for the router (delegation on), by id.
+const heldSince = new Map<string, number>()
 // One pass at a time, so a cancel cannot overtake the notification it takes back, and at most
 // one waiting behind it, so a notification that never settles cannot grow the queue.
 let pass: Promise<void> = Promise.resolve()
@@ -77,6 +82,7 @@ export function startNotify(): void {
   sharedAt = undefined
   atStart = undefined
   tried.clear()
+  heldSince.clear()
   isOwnerTurnNext = false
   pass = Promise.resolve()
   isPassQueued = false
@@ -200,7 +206,10 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
   const open = state.items.filter(isOpen)
   const unanswered = new Set(open.filter(item => !item.response).map(item => item.id))
   // An id no longer waiting may come back as a new item: it is tried again then (the record decides).
-  if (state.error === undefined) for (const id of tried) if (!unanswered.has(id)) tried.delete(id)
+  if (state.error === undefined) {
+    for (const id of tried) if (!unanswered.has(id)) tried.delete(id)
+    for (const id of heldSince.keys()) if (!unanswered.has(id)) heldSince.delete(id)
+  }
   if (atStart === undefined) {
     // A list that is there but could not be read says nothing about what was open at the start;
     // one that does not exist yet starts empty, so its first items can notify.
@@ -219,8 +228,19 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
   const last = Math.max(lastActive ?? now, shared ?? -Infinity)
   if (!isAway(last, now, options.awayMinutes)) return
   // An item the router may still give the delegate waits; it is looked at again on the next pass.
+  // Not past HOLD_MS, though: from the first pass that held it, it is the owner's all the same, and
+  // announced then (taken back as usual if the delegate answers it later).
   const fresh: ActionItem[] = []
-  for (const item of candidates) if (await deps.isOwners(item).catch(() => false)) fresh.push(item)
+  for (const item of candidates) {
+    if (await deps.isOwners(item).catch(() => false)) {
+      heldSince.delete(item.id)
+      fresh.push(item)
+      continue
+    }
+    const since = heldSince.get(item.id)
+    if (since === undefined) heldSince.set(item.id, now)
+    else if (now - since >= HOLD_MS) fresh.push(item)
+  }
   const name = nameOf(root)
   // A few are claimed and announced one at a time, each claim landing before its notification.
   if (fresh.length <= MAX_SINGLE) {

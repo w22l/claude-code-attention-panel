@@ -127,18 +127,21 @@ export async function registerProject($: EngineInterface, root: string, file: st
 }
 
 // One call in flight per key: a pass that finds one under way waits on it rather than start
-// another, so a disk that never answers holds one read per file, not one every 5 seconds.
-const inFlight = new Map<string, Promise<unknown>>()
+// another, so a disk that never answers holds one read per file, not one every 5 seconds. A call
+// still pending after STUCK_MS is let go (not cancelled: the engine has no way to) and the next
+// pass starts afresh, so a file that recovers is read again; the map holds one call per file.
+const STUCK_MS = 60_000
+const inFlight = new Map<string, { run: Promise<unknown>; at: number }>()
 
-function once<T>(key: string, job: () => Promise<T>): Promise<T> {
+function once<T>(key: string, now: number, job: () => Promise<T>): Promise<T> {
   const was = inFlight.get(key)
-  if (was) return was as Promise<T>
+  if (was && now - was.at < STUCK_MS && now >= was.at) return was.run as Promise<T>
   const run = job()
-  inFlight.set(key, run)
-  void run.then(
-    () => inFlight.delete(key),
-    () => inFlight.delete(key),
-  )
+  inFlight.set(key, { run, at: now })
+  const done = () => {
+    if (inFlight.get(key)?.run === run) inFlight.delete(key)
+  }
+  void run.then(done, done)
 
   return run
 }
@@ -157,9 +160,10 @@ async function timed<T>($: EngineInterface, work: Promise<T>, late: T): Promise<
 }
 
 // Whether a list file is not there. A check that fails or is slow counts as there: the read then
-// says whether it can be read.
-function isMissing($: EngineInterface, file: string): Promise<boolean> {
-  const check = once(`exists:${file}`, async () => !(await $.fs.exists(file))).catch(() => false)
+// says whether it can be read. Bounded by READ_MS, and one check in flight per file.
+export async function isMissing($: EngineInterface, file: string): Promise<boolean> {
+  const now = await $.clock.now()
+  const check = once(`exists:${file}`, now, async () => !(await $.fs.exists(file))).catch(() => false)
 
   return timed($, check, false)
 }
@@ -167,8 +171,9 @@ function isMissing($: EngineInterface, file: string): Promise<boolean> {
 // What a project's list holds that is still open, or undefined when it cannot be read as a list
 // (or does not answer in READ_MS). The read is by range, which rejects a directory or a device
 // and takes at most MAX_LIST + 1 bytes.
-function openItems($: EngineInterface, file: string): Promise<ReturnType<typeof parse>['items'] | undefined> {
-  const read = once(`read:${file}`, async () => {
+async function openItems($: EngineInterface, file: string): Promise<ReturnType<typeof parse>['items'] | undefined> {
+  const now = await $.clock.now()
+  const read = once(`read:${file}`, now, async () => {
     const text = String(await $.fs.read(file, { length: MAX_LIST + 1 }))
     if (text.length > MAX_LIST) return undefined
     const { items, skipped } = parse(text)

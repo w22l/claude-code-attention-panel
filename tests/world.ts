@@ -56,6 +56,8 @@ export function session(on: On, initial?: string, now?: number) {
     notifyHold: undefined as Promise<void> | undefined,
     // Set, a store write to a key it says yes to fails.
     storeSetFails: undefined as undefined | ((key: string) => boolean),
+    // Set, every `fs.exists` waits for it, as a disk that never answers would.
+    existsHold: undefined as Promise<void> | undefined,
     // How often git was run, and switches that make the file fail.
     runs: 0,
     isUnreadable: false,
@@ -173,7 +175,11 @@ export function session(on: On, initial?: string, now?: number) {
     return { value: world.text }
   })
   // Asked with `in`, so a test that counts the reads of a file (a getter on `files`) counts reads only.
-  on('fs.exists', (_, e) => ({ value: e.path === FILE ? world.readFailure !== undefined || (!world.isUnreadable && world.text !== undefined) : e.path in world.files }))
+  on('fs.exists', async (_, e) => {
+    if (world.existsHold !== undefined) await world.existsHold
+
+    return { value: e.path === FILE ? world.readFailure !== undefined || (!world.isUnreadable && world.text !== undefined) : e.path in world.files }
+  })
   on('fs.write', (_, e) => {
     if (world.isUnwritable) throw new Error('EACCES')
     if (e.path === FILE) world.text = e.text

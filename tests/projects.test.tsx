@@ -554,3 +554,35 @@ test('M10: a read that never settles is reused, not started again, by later pass
   }
   expect(hung).toBe(1)
 })
+
+test('H3: a read stuck for over a minute is let go, and a later pass reads afresh', async () => {
+  const fake = at(fakeEngine())
+  fake.files['/stuck/l.json'] = list(item('s'))
+  await fake.store.set('projects', { '/stuck': { file: '/stuck/l.json', at: iso(NOW) } })
+  const read = fake.engine.fs.read.bind(fake.engine.fs) as (path: string, opts?: unknown) => Promise<string>
+  let isStuck = true
+  let calls = 0
+  ;(fake.engine.fs as { read: unknown }).read = (path: string, opts?: unknown) => {
+    if (path === '/stuck/l.json') calls += 1
+    if (path === '/stuck/l.json' && isStuck) return new Promise<string>(() => undefined)
+
+    return read(path, opts)
+  }
+  const pass = async () => {
+    const pending = readProjects(fake.engine, '/stuck')
+    await fake.clock.advance(3000)
+
+    return (await pending).projects[0]
+  }
+  expect((await pass())?.error).toBe('unreadable')
+  await fake.clock.advance(30_000)
+  isStuck = false
+  // Within the minute the stuck read is still the one waited on.
+  expect((await pass())?.error).toBe('unreadable')
+  expect(calls).toBe(1)
+  await fake.clock.advance(30_000)
+  const fresh = await pass()
+  expect(calls).toBe(2)
+  expect(fresh?.error).toBeUndefined()
+  expect(fresh?.open.map(one => one.title)).toEqual(['Title s'])
+})
