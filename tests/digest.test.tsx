@@ -7,6 +7,7 @@ import {
   MAX_LIST_ITEMS,
   STALE_DAYS_DEFAULT,
   activityFor,
+  askedDays,
   buildDigest,
   claimDay,
   digestHourOf,
@@ -105,10 +106,10 @@ test('localDay crosses midnight and a time-zone offset correctly', () => {
   expect(localDay(new Date(2026, 11, 19, 0, 0, 0, 0).getTime())).toBe('2026-12-19')
   expect(localDay(new Date(2027, 0, 1, 0, 0).getTime())).toBe('2027-01-01')
   expect(localDay(new Date(2026, 0, 5, 3).getTime())).toBe('2026-01-05')
-  // a UTC moment is placed in the local day, not the UTC one
-  const lateUtc = Date.UTC(2026, 11, 18, 23, 30)
-  const d = new Date(lateUtc)
-  expect(localDay(lateUtc)).toBe(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`)
+  // a UTC moment is placed in the local day, not the UTC one: shifted by the zone's offset, its UTC date is the local date
+  for (const t of [Date.UTC(2026, 11, 18, 23, 30), Date.UTC(2026, 11, 18, 0, 30), Date.UTC(2026, 6, 1, 12)]) {
+    expect(localDay(t)).toBe(iso(t - new Date(t).getTimezoneOffset() * 60_000).slice(0, 10))
+  }
 })
 
 test('asked: since yesterday or today by date string', async () => {
@@ -133,6 +134,36 @@ test('asked: since yesterday or today by date string', async () => {
   expect(p.asked).not.toContain('Title old')
   expect(p.asked).not.toContain('Title none')
   expect(p.asked).not.toContain('Title junk')
+})
+
+test('asked days in a zone west and east of UTC', () => {
+  // 07:30 UTC on the 19th: 23:30 on the 18th in Los Angeles (480 minutes behind), 15:30 on the 19th in Taipei
+  const t = Date.UTC(2026, 11, 19, 7, 30)
+  expect(askedDays(t, 480)).toEqual(['2026-12-18', '2026-12-17', '2026-12-19'])
+  expect(askedDays(t, -480)).toEqual(['2026-12-19', '2026-12-18', '2026-12-19'])
+  // across a month and a year
+  expect(askedDays(Date.UTC(2027, 0, 1, 2), 0)).toEqual(['2027-01-01', '2026-12-31', '2027-01-01'])
+  expect(askedDays(Date.UTC(2027, 0, 1, 2), 300)).toEqual(['2026-12-31', '2026-12-30', '2027-01-01'])
+  // the default is this process's zone, as localDay
+  expect(askedDays(NOW).slice(0, 2)).toEqual([localDay(NOW), yesterdayLocal()])
+})
+
+test('asked: the edges of the day cut', async () => {
+  // late in the local evening: the UTC date the tool writes now may already be the local tomorrow (west of UTC)
+  const late = new Date(2026, 11, 18, 23, 30).getTime()
+  const fake = at(fakeEngine(), late)
+  fake.files['/a/l.json'] = list(item('utcnow', { since: utcDate(late) }), item('tomorrow', { since: localDay(late + DAY) }))
+  await fake.store.set('projects', { '/a': { file: '/a/l.json', at: iso(late) } })
+  const asked = (await buildDigest(fake.engine, '/a', late)).projects[0]?.asked ?? []
+  expect(asked).toContain('Title utcnow')
+  if (utcDate(late) !== localDay(late + DAY)) expect(asked).not.toContain('Title tomorrow')
+  // just after local midnight: the day before yesterday is out, yesterday is in
+  const early = new Date(2026, 11, 18, 0, 0, 1).getTime()
+  const two = at(fakeEngine(), early)
+  two.files['/a/l.json'] = list(item('dby', { since: '2026-12-16' }), item('yday', { since: '2026-12-17' }), item('today', { since: '2026-12-18' }))
+  await two.store.set('projects', { '/a': { file: '/a/l.json', at: iso(early) } })
+  expect((await buildDigest(two.engine, '/a', early)).projects[0]?.asked).toEqual(['Title yday', 'Title today'])
+  expect((await activityFor(two.engine, '/a', '/a/l.json', early)).asked).toBe(2)
 })
 
 test('answered by you, a delegate persona and a rule within 24 hours, exactly 24 h old in or out as specified, future respondedAt excluded', async () => {

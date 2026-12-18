@@ -42,17 +42,19 @@ export const digestHourOf = (raw: unknown): number => {
   return hour !== undefined && hour >= 0 && hour <= 23 ? hour : DIGEST_HOUR_DEFAULT
 }
 
-const pad = (n: number): string => String(n).padStart(2, '0')
-const dayOfDate = (d: Date): string => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+// The calendar date of a moment in a zone `offset` minutes behind UTC (as getTimezoneOffset gives it).
+const dayIn = (now: number, offset: number): string => new Date(now - offset * 60_000).toISOString().slice(0, 10)
 
 // The local calendar date of a moment, `YYYY-MM-DD`: what the once-a-day claims are keyed by.
-export const localDay = (now: number): string => dayOfDate(new Date(now))
+export const localDay = (now: number): string => dayIn(now, new Date(now).getTimezoneOffset())
 
-// The local calendar day before, by the calendar (a day of 23 or 25 hours is still one day).
-const localYesterday = (now: number): string => {
-  const d = new Date(now)
+// The dates a date-only `since` may carry to count as asked: today's and yesterday's local date
+// (yesterday by the calendar, so a day of 23 or 25 hours is still one day), and today's UTC date,
+// which is what the tool writes (west of UTC, late in the day, that is the local tomorrow).
+export function askedDays(now: number, offset: number = new Date(now).getTimezoneOffset()): string[] {
+  const today = dayIn(now, offset)
 
-  return dayOfDate(new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1, 12))
+  return [today, new Date(Date.parse(`${today}T00:00:00Z`) - DAY).toISOString().slice(0, 10), new Date(now).toISOString().slice(0, 10)]
 }
 
 // Stale: open, and waited at least `staleDays` whole days by the arithmetic of the age the
@@ -119,9 +121,7 @@ type Window = {
 // the log still counts. Only the newest LOG_LIMIT log entries are looked at.
 function windowOf(items: ActionItem[] | undefined, log: LogEntry[], now: number): Window {
   const list = items ?? []
-  // A date-only `since` is a day: today's or yesterday's local date. The tool writes the UTC
-  // date, so today's UTC date also counts (west of UTC it can be the local tomorrow).
-  const days = new Set([localDay(now), localYesterday(now), new Date(now).toISOString().slice(0, 10)])
+  const days = new Set(askedDays(now))
   const asked = list.filter(one => typeof one.since === 'string' && days.has(one.since.slice(0, 10))).map(one => titleOf(one.title))
   const answeredItems = list.filter(one => inWindow(one.respondedAt, now))
   const answered = answeredItems.map(one => ({ title: titleOf(one.title), by: byOf(one.answeredBy) }))
@@ -134,7 +134,8 @@ function windowOf(items: ActionItem[] | undefined, log: LogEntry[], now: number)
   for (const e of recent) {
     if (!inWindow(e.at, now)) continue
     if (e.route === 'opinion') delegate.comments += 1
-    // A run: a delegate route with an outcome, but not one stopped because another session ran it.
+    // A run: a delegate route with an outcome. `stopped` is not one: it is logged before any run
+    // begins, when another session holds the lock (route.ts runJob), and that session logs the run.
     if (e.route !== 'delegate' || e.outcome === undefined || e.outcome === 'stopped') continue
     delegate.runs += 1
     if (e.outcome === 'escalated') delegate.escalated += 1
