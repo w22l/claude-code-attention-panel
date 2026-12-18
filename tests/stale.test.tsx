@@ -1,0 +1,266 @@
+import { expect, test } from 'claude-code/testing'
+
+import { localDay } from '../hooks/digest'
+import { PANE, START, list, session } from './world'
+import type { Entry } from './world'
+
+type World = ReturnType<typeof session>
+type Pane = { findAll: (q: Record<string, unknown>) => Promise<Array<{ text?: string }>>; unmount: () => Promise<unknown> }
+
+const NOW = Date.parse('2026-12-18T12:00:00Z')
+const MINUTE = 60_000
+const KEY = 'stale:/proj'
+const NUDGED = 'nudged:/proj'
+const ALWAYS = { options: { notifyAwayMinutes: 0 } }
+const SOON = { options: { notifyAwayMinutes: 2 } }
+const item = (id: string, since: unknown, extra: Entry = {}): Entry => ({ id, kind: 'decision', title: `Item ${id}`, ...(since === undefined ? {} : { since }), ...extra })
+
+const texts = async (ui: Pane): Promise<string[]> => (await ui.findAll({ type: 'Text' })).map(one => one.text ?? '')
+const sent = (world: World) => world.notifies.map(({ text, title, key }) => ({ text, title, key }))
+
+async function pane($: { ui: { mount: (p: typeof PANE) => Promise<unknown> } }, world: World): Promise<string[]> {
+  await world.clock.settle()
+  const ui = (await $.ui.mount(PANE)) as Pane
+  const all = await texts(ui)
+  await ui.unmount()
+
+  return all
+}
+
+test("a stale item's age is drawn with ⚠ and the header counts them", async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-15'), item('b', '2026-12-16'), item('c', '2026-12-18')), NOW)
+  await $.session.start(START)
+  const all = await pane($, world)
+
+  expect(all).toContain('⚠ 3d')
+  expect(all).toContain('⚠ 2d')
+  expect(all).toContain('today')
+  expect(all).not.toContain('⚠ today')
+  expect(all).toContain('2 waiting more than 2 days')
+  // The header sits above the list.
+  expect(all.indexOf('2 waiting more than 2 days')).toBeLessThan(all.findIndex(one => one.startsWith('Decide')))
+})
+
+test('a fresh item and an item with no since are not marked', async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-18'), item('b', '2026-12-17'), item('c', undefined), item('d', 'soon'), item('e', 20261201), item('f', '2026-12-25')), NOW)
+  await $.session.start(START)
+  const all = await pane($, world)
+
+  expect(all.filter(one => one.includes('⚠'))).toEqual([])
+  expect(all.filter(one => one.includes('waiting more than'))).toEqual([])
+  expect(all).toContain('1d')
+})
+
+test('away with a stale item: exactly one reminder, with the project name, count and first stale title', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('fresh', '2026-12-18'), item('key', '2026-12-16', { title: 'Rotate the key' }), item('rel', '2026-12-14', { title: 'Approve the release' })), NOW)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+
+  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '2 items have waited more than 2 days: Approve the release', key: KEY }])
+  // The claim was in the store, naming this session, before the notification was asked for.
+  expect(world.notifies[0]?.store[NUDGED]).toEqual({ day: localDay(world.clock.now()), by: 's1' })
+
+  await world.clock.advance(MINUTE)
+  expect(world.notifies.length).toBe(1)
+})
+
+test('not while active', SOON, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  await $.session.start(START)
+  await world.clock.advance(MINUTE)
+  expect(world.notifies).toEqual([])
+
+  await $.prompt.submit({ text: 'go on', origin: { kind: 'composer' } } as never)
+  await world.clock.advance(1.5 * MINUTE)
+  expect(world.notifies).toEqual([])
+  // Nothing claimed while the owner is at the keyboard: a later absence still gets its reminder.
+  expect(world.store[NUDGED]).toBeUndefined()
+
+  await world.clock.advance(MINUTE)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY])
+})
+
+test('once per local day: not again at the next refresh, again the next day', ALWAYS, async ($, on) => {
+  // Two minutes before local midnight.
+  const d = new Date(NOW)
+  const midnight = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime()
+  const world = session(on, list(item('a', '2026-12-01')), midnight - 2 * MINUTE)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.notifies.length).toBe(1)
+  const first = localDay(world.clock.now())
+
+  await world.clock.advance(MINUTE)
+  expect(world.notifies.length).toBe(1)
+
+  await world.clock.advance(2 * MINUTE)
+  const second = localDay(world.clock.now())
+  expect(second).not.toBe(first)
+  expect(world.notifies.map(one => one.key)).toEqual([KEY, KEY])
+  expect(world.store[NUDGED]).toEqual({ day: second, by: 's1' })
+
+  await world.clock.advance(MINUTE)
+  expect(world.notifies.length).toBe(2)
+})
+
+test('two sessions on the project: one reminder', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  // Another session reminded today already.
+  world.store[NUDGED] = { day: localDay(NOW), by: 's2' }
+  await $.session.start(START)
+  await world.clock.advance(30_000)
+  expect(world.notifies).toEqual([])
+
+  // Restarted: the claim of the session before is not made again either.
+  world.store[NUDGED] = { day: localDay(NOW), by: 's1' }
+  world.sessionId = 's1-restarted'
+  await world.clock.advance(30_000)
+  expect(world.notifies).toEqual([])
+})
+
+test('two sessions racing: the one whose claim reads back sends it', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  // Between this session's write and its read-back, the other session writes its own claim.
+  let reads = 0
+  world.storeHold = key => {
+    if (key !== NUDGED) return undefined
+    reads += 1
+    if (reads === 2) world.store[NUDGED] = { day: localDay(NOW), by: 's2' }
+
+    return undefined
+  }
+  await $.session.start(START)
+  await world.clock.advance(30_000)
+  expect(world.notifies).toEqual([])
+  expect(world.store[NUDGED]).toEqual({ day: localDay(NOW), by: 's2' })
+})
+
+test('an item answered a moment ago gets no reminder', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10', { response: 'accepted' }), item('b', '2026-12-10', { done: true })), NOW)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.notifies).toEqual([])
+  expect(world.store[NUDGED]).toBeUndefined()
+  // Nor marked or counted in the pane: it waits on Claude now, not on the owner.
+  const before = await pane($, world)
+  expect(before.filter(one => one.includes('⚠') || one.includes('waiting more than'))).toEqual([])
+
+  world.text = list(item('a', '2026-12-10', { response: 'accepted', title: 'Answered one' }), item('c', '2026-12-12', { title: 'Still open' }))
+  await world.clock.advance(5000)
+  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 items have waited more than 2 days: Still open', key: KEY }])
+  expect(await pane($, world)).toContain('1 waiting more than 2 days')
+})
+
+test('when nothing is stale any more the reminder is taken back, once', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.notifies.length).toBe(1)
+
+  // A list that is missing may be a failed read: nothing is taken back on it.
+  world.text = undefined
+  await world.clock.advance(10_000)
+  expect(world.cancels).toEqual([])
+
+  world.text = list(item('a', '2026-12-10', { done: true }))
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([KEY])
+  expect(world.store[NUDGED]).toEqual({ day: localDay(NOW), by: 's1', cancelled: true })
+
+  await world.clock.advance(30_000)
+  expect(world.cancels).toEqual([KEY])
+  // Not raised again the same day.
+  world.text = list(item('a', '2026-12-10', { done: true }), item('b', '2026-12-11'))
+  await world.clock.advance(30_000)
+  expect(world.notifies.length).toBe(1)
+})
+
+test("another session's reminder is taken back at the first list that was read", async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-18')), NOW)
+  world.store[NUDGED] = { day: localDay(NOW), by: 's2' }
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.cancels).toEqual([KEY])
+  expect((world.store[NUDGED] as { cancelled?: boolean }).cancelled).toBe(true)
+  await world.clock.advance(30_000)
+  expect(world.cancels).toEqual([KEY])
+})
+
+test('nudgeStale off silences it', { options: { nudgeStale: false, notifyAwayMinutes: 0 } }, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  await $.session.start(START)
+  await world.clock.advance(30_000)
+  expect(world.notifies).toEqual([])
+  expect(world.store[NUDGED]).toBeUndefined()
+})
+
+test('staleDays sets the threshold', { options: { staleDays: 3, notifyAwayMinutes: 0 } }, async ($, on) => {
+  const world = session(on, list(item('two', '2026-12-16'), item('three', '2026-12-15', { title: 'Three days' })), NOW)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(sent(world)).toEqual([{ title: 'Waiting on you in proj', text: '1 items have waited more than 3 days: Three days', key: KEY }])
+  const all = await pane($, world)
+  expect(all).toContain('⚠ 3d')
+  expect(all).toContain('2d')
+  expect(all).not.toContain('⚠ 2d')
+  expect(all).toContain('1 waiting more than 3 days')
+})
+
+test('a staleDays below 1 means 2', { options: { staleDays: 0, notifyAwayMinutes: 0 } }, async ($, on) => {
+  const world = session(on, list(item('two', '2026-12-16')), NOW)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.notifies[0]?.text).toBe('1 items have waited more than 2 days: Item two')
+})
+
+test('a throwing notify does not break the pass', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  world.isNotifyFailing = true
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.notifies.length).toBe(1)
+  // The claim stays: no second try today.
+  await world.clock.advance(30_000)
+  expect(world.notifies.length).toBe(1)
+  expect(world.store[NUDGED]).toEqual({ day: localDay(NOW), by: 's1' })
+  // The refresh goes on: the pane still sees the list.
+  world.text = list(item('a', '2026-12-10'), item('b', '2026-12-18'))
+  await world.clock.advance(5000)
+  expect(world.statuses.at(-1)).toBe('2 waiting on you')
+})
+
+test('hostile titles are cleaned and clipped to 80', ALWAYS, async ($, on) => {
+  const hostile = `‮evil\u0007\u001b]0;pwn\u0007\r\n ${'x'.repeat(300)}`
+  const world = session(on, list(item('a', '2026-12-10', { title: hostile })), NOW)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  const text = world.notifies[0]?.text ?? ''
+  const prefix = '1 items have waited more than 2 days: '
+  expect(text.startsWith(prefix)).toBe(true)
+  const title = text.slice(prefix.length)
+  expect(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)).toBe(false)
+  expect([...title].length).toBe(80)
+  expect(title.startsWith('evil ]0;pwn x')).toBe(true)
+  expect(title.endsWith('…')).toBe(true)
+})
+
+test('a title that cleans to nothing is sent as (untitled)', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10', { title: '\u0007​' })), NOW)
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  expect(world.notifies[0]?.text).toBe('1 items have waited more than 2 days: (untitled)')
+})
+
+test('no prompt, no list write', ALWAYS, async ($, on) => {
+  const world = session(on, list(item('a', '2026-12-10')), NOW)
+  const text = world.text
+  await $.session.start(START)
+  await world.clock.advance(5000)
+  world.text = list(item('a', '2026-12-10', { done: true }))
+  await world.clock.advance(5000)
+  expect(world.notifies.length).toBe(1)
+  expect(world.cancels).toEqual([KEY])
+  expect(world.prompts).toEqual([])
+  expect(world.writes).toEqual([])
+  expect(text).toContain('Item a')
+})

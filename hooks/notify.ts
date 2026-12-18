@@ -121,6 +121,16 @@ export function watchActivity(on: Parameters<Register>[0], pane: string): void {
   })
 }
 
+// Whether the owner counts as away now, by this session's activity and the others' (in the store),
+// with the same `notifyAwayMinutes`. A session that has seen nothing yet counts from now.
+export async function isOwnerAway($: EngineInterface): Promise<boolean> {
+  const now = await $.clock.now()
+  lastActive ??= now
+  const shared = await lastActiveShared($)
+
+  return isAway(Math.max(lastActive, shared ?? -Infinity), now, options.awayMinutes)
+}
+
 // Takes back the notification of every announced item that is no longer open and unanswered,
 // once across the sessions: the entry is marked first, and only the session that marked it cancels.
 async function cancelGone($: EngineInterface, root: string, open: Set<string>): Promise<void> {

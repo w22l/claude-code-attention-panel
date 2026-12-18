@@ -10,6 +10,7 @@ import { DEFAULTS, editSettings, isPlainName } from './personas'
 import { type By, type RouterDeps, changeDelegation, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
 import { closeAll, drawAll, openAll, refreshAll } from './all-projects'
 import { countOthers, loadProjects, registerProject } from './projects'
+import { STALE_MARK, configureStale, kickStale, staleHeader, waitingStale } from './stale'
 import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
 
 const PANE = 'attention'
@@ -310,6 +311,7 @@ async function refresh($: EngineInterface, file: string): Promise<void> {
   } finally {
     kickRouting()
     kickNotify($, { root: () => projectRoot($), board: () => read($, board) })
+    kickStale($, { root: () => projectRoot($), board: () => read($, board) })
   }
 }
 
@@ -828,6 +830,7 @@ export const register: Register = (on, options) => {
   const isInstructing = options.instructClaude !== false
   const isAutoCapturing = options.autoCapture === true
   configureNotify(options)
+  configureStale(options)
   watchActivity(on, PANE)
 
   // The open items when the turn began, and whether this turn is the mod's own
@@ -1072,6 +1075,9 @@ export const register: Register = (on, options) => {
     const dv = await read($, delegation)
     const shown = ORDER.flatMap(group => state.items.filter(item => isOpen(item) && groupOf(item) === group))
     const done = state.items.filter(item => item.done).length
+    // The stale items, marked by their age and counted in a dim line above the list.
+    const stale = new Set(waitingStale(shown, now))
+    const header = staleHeader(stale.size)
     // The pane has the keyboard only where there is one to have: never on the mobile app.
     const hasKeyboard = e.surface !== 'mobile' && e.props.isFocused
     const ring = await read($, focused)
@@ -1359,6 +1365,11 @@ export const register: Register = (on, options) => {
           </Box>
         )}
         {!state.error && shown.length === 0 && <Text dimColor>Nothing is waiting on you.</Text>}
+        {header !== undefined && (
+          <Box marginBottom={1}>
+            <Text dimColor>{header}</Text>
+          </Box>
+        )}
         {ORDER.map(group => {
           const items = shown.filter(item => groupOf(item) === group)
           if (items.length === 0) return null
@@ -1380,7 +1391,14 @@ export const register: Register = (on, options) => {
                       </Box>
                       {ageOf(item.since, now) !== undefined && (
                         <Box flexShrink={0}>
-                          <Text dimColor>{ageOf(item.since, now)}</Text>
+                          {stale.has(item) ? (
+                            <Text dimColor>
+                              {STALE_MARK}
+                              <Text dimColor>{ageOf(item.since, now)}</Text>
+                            </Text>
+                          ) : (
+                            <Text dimColor>{ageOf(item.since, now)}</Text>
+                          )}
                         </Box>
                       )}
                     </Box>

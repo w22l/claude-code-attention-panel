@@ -46,6 +46,18 @@
       "title": "Show the item's title in the notification",
       "description": "Off: the notification says only that an item is blocked and waiting on you, so nothing of the item shows on a locked screen",
       "default": true
+    },
+    "nudgeStale": {
+      "type": "boolean",
+      "title": "Remind me of items that have waited too long",
+      "description": "While you are away, raise one notification a day per project when items have waited at least staleDays days, and take it back once none has",
+      "default": true
+    },
+    "staleDays": {
+      "type": "number",
+      "title": "Days before an item counts as waiting too long",
+      "description": "Whole days an open item may wait before the pane marks it with a warning sign and the reminder counts it. 1 or more; anything else means 2",
+      "default": 2
     }
   },
   "author": {
