@@ -309,17 +309,36 @@ test('a quiet project is quiet; an unreadable list shows unreadable but still co
   expect(bad?.isQuiet).toBe(false)
   expect(bad?.delegate.runs).toBe(1)
   expect(bad?.overturned).toEqual(['Log 1'])
-  expect(gone?.error).toBe('unreadable')
-  expect(gone?.isQuiet).toBe(true)
+  // Another project whose list is not there is left out, as the all-projects view leaves it out.
+  expect(gone).toBeUndefined()
+  expect(projects.map(one => one.root)).toEqual(['/q', '/bad'])
   const counts = await activityFor(fake.engine, '/bad', '/bad/l.json', NOW)
   expect(counts).toEqual({ asked: 0, answered: 0, byDelegates: 0, overturned: 1, runs: 1, listReadable: false })
   // a list that never answers is unreadable after 3 seconds, and its timer is cancelled when another wins
+  // (A file of its own: one read is kept in flight per file across the module, so the read that
+  // never ends must not be one the later tests would wait on.)
   const slow = at(fakeEngine())
-  await setup(slow, [item('a', { since: localDay(NOW) })])
+  slow.files['/slow/l.json'] = list(item('a', { since: localDay(NOW) }))
   ;(slow.engine.fs as { read: unknown }).read = () => new Promise<string>(() => undefined)
-  const pending = activityFor(slow.engine, '/a', '/a/l.json', NOW)
+  const pending = activityFor(slow.engine, '/slow', '/slow/l.json', NOW)
   await slow.clock.advance(3000)
   expect((await pending).listReadable).toBe(false)
+})
+
+test('this project with no list yet: first even unregistered, not unreadable, its log still counts', async () => {
+  const fake = at(fakeEngine())
+  fake.files['/o/l.json'] = list(item('o', { since: '2026-12-01' }))
+  await fake.store.set('projects', { '/o': { file: '/o/l.json', at: iso(NOW) } })
+  await fake.store.set('log:/n', log([{ outcome: 'answered' }]))
+  const { projects } = await buildDigest(fake.engine, '/n', NOW, '/n/l.json')
+  expect(projects.map(p => [p.root, p.isCurrent])).toEqual([
+    ['/n', true],
+    ['/o', false],
+  ])
+  expect(projects[0]?.error).toBeUndefined()
+  expect(projects[0]?.asked).toEqual([])
+  expect(projects[0]?.delegate.runs).toBe(1)
+  expect(projects[0]?.isQuiet).toBe(false)
 })
 
 test('lists are read by range; at most 500 items, the newest kept', async () => {

@@ -196,7 +196,6 @@ test('an unreadable, invalid or non-list file shows list unreadable and the othe
     ['deep', 'unreadable'],
     ['huge', 'unreadable'],
     ['dir', 'unreadable'],
-    ['missing', 'unreadable'],
     ['allbad', 'unreadable'],
     ['empty', undefined],
   ])
@@ -270,7 +269,8 @@ test('takeNotified is true once per id for two callers sharing a store', async (
 test('takeNotified keeps the newest 200 and survives a hand-edited entry', async () => {
   const fake = at(fakeEngine())
   const old: Record<string, unknown> = {}
-  for (let n = 0; n < 250; n++) old[`id${n}`] = { at: iso(NOW - (n + 1) * 1000), by: 's' }
+  // Taken back, so they may be pruned (an entry still waiting never is).
+  for (let n = 0; n < 250; n++) old[`id${n}`] = { at: iso(NOW - (n + 1) * 1000), by: 's', cancelled: true }
   await fake.store.set('notified:/a', old)
   expect(await takeNotified(fake.engine, '/a', 'fresh')).toBe(true)
   const kept = stored(fake, 'notified:/a') as Record<string, unknown>
@@ -496,4 +496,124 @@ test('M11: the view carries cleaned, clipped display fields', async () => {
   expect(p?.display.path).not.toMatch(/[\u0000-\u001f\u202e]/)
   expect([...(p?.display.path ?? '')].length).toBeLessThanOrEqual(120)
   expect(p?.root).toBe(root)
+})
+
+// Final review wave.
+
+test('I1: a list never created is left out for another project and named nothing waiting for this one', async () => {
+  const fake = at(fakeEngine())
+  const entries: Record<string, unknown> = {}
+  // 25 other projects that never made a list, the newest, and 20 that did.
+  for (let n = 0; n < 25; n++) entries[`/gone${n}`] = { file: `/gone${n}/l.json`, at: iso(NOW - n * 10) }
+  for (let n = 0; n < 20; n++) {
+    fake.files[`/p${n}/l.json`] = list(item('x'))
+    entries[`/p${n}`] = { file: `/p${n}/l.json`, at: iso(NOW - 1000 - n * 10) }
+  }
+  await fake.store.set('projects', entries)
+  const reads = counted(fake)
+  // This session's own list was never made, and it is not registered yet.
+  const view = await readProjects(fake.engine, '/here', '/here/l.json')
+  expect(view.projects[0]).toMatchObject({ root: '/here', isCurrent: true, open: [], moreItems: 0, isMissing: true })
+  expect(view.projects[0]?.error).toBeUndefined()
+  // The missing lists take no slot: 19 of the 20 real ones are drawn after this project.
+  expect(view.projects.slice(1).map(p => p.root)).toEqual(Array.from({ length: 19 }, (_, n) => `/p${n}`))
+  expect(view.moreProjects).toBe(1)
+  expect(reads.some(path => path.startsWith('/gone'))).toBe(false)
+  // Nor are they counted, nor read for the count.
+  reads.length = 0
+  expect(await countOthers(fake.engine, '/here')).toBe(VIEW_PROJECTS)
+  expect(reads.some(path => path.startsWith('/gone'))).toBe(false)
+})
+
+test('M9: blocked items come first in a project, then the order of the file', async () => {
+  const fake = at(fakeEngine())
+  fake.files['/a/l.json'] = list(item('d1'), item('r1', { kind: 'review' }), item('b1', { kind: 'blocked' }), item('d2'), item('d3'), item('d4'), item('b2', { kind: 'blocked' }))
+  await fake.store.set('projects', { '/a': { file: '/a/l.json', at: iso(NOW) } })
+  const view = await readProjects(fake.engine, '/a')
+  expect(view.projects[0]?.open.map(one => one.title)).toEqual(['Title b1', 'Title b2', 'Title d1', 'Title r1', 'Title d2'])
+  expect(view.projects[0]?.moreItems).toBe(2)
+})
+
+test('M10: a read that never settles is reused, not started again, by later passes', async () => {
+  const fake = at(fakeEngine())
+  fake.files['/ok/l.json'] = list(item('a'))
+  fake.files['/hang/l.json'] = list(item('b'))
+  await fake.store.set('projects', { '/ok': { file: '/ok/l.json', at: iso(NOW) }, '/hang': { file: '/hang/l.json', at: iso(NOW - 1000) } })
+  const read = fake.engine.fs.read.bind(fake.engine.fs) as (path: string, opts?: unknown) => Promise<string>
+  let hung = 0
+  ;(fake.engine.fs as { read: unknown }).read = (path: string, opts?: unknown) => {
+    if (path !== '/hang/l.json') return read(path, opts)
+    hung += 1
+
+    return new Promise<string>(() => undefined)
+  }
+  for (let pass = 0; pass < 4; pass++) {
+    const pending = readProjects(fake.engine, '/ok')
+    await fake.clock.advance(3000)
+    expect((await pending).projects.map(p => [p.name, p.error])).toEqual([['ok', undefined], ['hang', 'unreadable']])
+    await fake.clock.advance(2000)
+  }
+  expect(hung).toBe(1)
+})
+
+test('H3: a read stuck for over a minute is let go, and a later pass reads afresh', async () => {
+  const fake = at(fakeEngine())
+  fake.files['/stuck/l.json'] = list(item('s'))
+  await fake.store.set('projects', { '/stuck': { file: '/stuck/l.json', at: iso(NOW) } })
+  const read = fake.engine.fs.read.bind(fake.engine.fs) as (path: string, opts?: unknown) => Promise<string>
+  let isStuck = true
+  let calls = 0
+  ;(fake.engine.fs as { read: unknown }).read = (path: string, opts?: unknown) => {
+    if (path === '/stuck/l.json') calls += 1
+    if (path === '/stuck/l.json' && isStuck) return new Promise<string>(() => undefined)
+
+    return read(path, opts)
+  }
+  const pass = async () => {
+    const pending = readProjects(fake.engine, '/stuck')
+    await fake.clock.advance(3000)
+
+    return (await pending).projects[0]
+  }
+  expect((await pass())?.error).toBe('unreadable')
+  await fake.clock.advance(30_000)
+  isStuck = false
+  // Within the minute the stuck read is still the one waited on.
+  expect((await pass())?.error).toBe('unreadable')
+  expect(calls).toBe(1)
+  await fake.clock.advance(30_000)
+  const fresh = await pass()
+  expect(calls).toBe(2)
+  expect(fresh?.error).toBeUndefined()
+  expect(fresh?.open.map(one => one.title)).toEqual(['Title s'])
+})
+
+// PR #4 review wave.
+
+test('G2: a claim still waiting is never pruned, however many come after it', async () => {
+  const fake = at(fakeEngine())
+  expect(await takeNotified(fake.engine, '/a', 'first')).toBe(true)
+  for (let n = 0; n < 250; n++) {
+    fake.clock.time += 1000
+    expect(await takeNotified(fake.engine, '/a', `id${n}`)).toBe(true)
+  }
+  const kept = stored(fake, 'notified:/a') as Record<string, unknown>
+  expect(kept.first).toBeDefined()
+  // Not notified again, and still taken back.
+  expect(await takeNotified(fake.engine, '/a', 'first')).toBe(false)
+  expect(await markCancelled(fake.engine, '/a', 'first')).toBe(true)
+  // Cancelled entries are what is pruned: down to 200 once they are.
+  for (let n = 0; n < 250; n++) await markCancelled(fake.engine, '/a', `id${n}`)
+  expect(Object.keys(stored(fake, 'notified:/a') as object).length).toBeLessThanOrEqual(200)
+})
+
+test('G2: a hand-edited record cannot grow past 1000 entries', async () => {
+  const fake = at(fakeEngine())
+  const many: Record<string, unknown> = {}
+  for (let n = 0; n < 1500; n++) many[`w${n}`] = { at: iso(NOW - (n + 1) * 1000), by: 's' }
+  await fake.store.set('notified:/a', many)
+  expect(await takeNotified(fake.engine, '/a', 'fresh')).toBe(true)
+  const kept = stored(fake, 'notified:/a') as Record<string, unknown>
+  expect(Object.keys(kept)).toHaveLength(1000)
+  expect(kept.fresh).toBeDefined()
 })

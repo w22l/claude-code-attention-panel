@@ -128,8 +128,12 @@ export type AllProjectsView = {
     open: Array<{ kind: string; title: string; age?: string }>
     moreItems: number
     isUnreadable?: true
+    // This project's own list, not made yet.
+    isMissing?: true
   }>
   moreProjects: number
+  // The first read of the registry failed: nothing to show yet, and the view says so.
+  isUnread?: true
 } | null
 // The digest view as drawn: the header, and per project its cleaned name and path, a status
 // (`quiet`, `list unreadable`) and the section lines, all cleaned and clipped. Null while closed.
@@ -137,6 +141,8 @@ export type DigestView = {
   header: string
   projects: Array<{ name: string; path: string; isCurrent: boolean; status?: 'quiet' | 'list unreadable'; lines: string[] }>
   moreProjects: number
+  // The first read of the registry failed: nothing to show yet, and the view says so.
+  isUnread?: true
 } | null
 
 declare module 'claude-code' {

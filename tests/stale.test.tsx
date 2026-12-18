@@ -300,3 +300,14 @@ test('a take-back the store refuses is tried again at the next pass', ALWAYS, as
   await world.clock.advance(30_000)
   expect(world.cancels).toEqual([KEY])
 })
+
+test('a project with no list: nothing stale, no reminder, nothing claimed', ALWAYS, async ($, on) => {
+  const world = session(on, undefined, NOW)
+  await $.session.start(START)
+  await world.clock.advance(MINUTE)
+
+  expect(world.notifies).toEqual([])
+  expect(world.cancels).toEqual([])
+  expect(world.store[NUDGED]).toBeUndefined()
+  expect((await pane($, world)).filter(one => one.includes('waiting more than'))).toEqual([])
+})

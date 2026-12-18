@@ -82,7 +82,8 @@ export function markOverturned($: EngineInterface, root: string, id: string): Pr
 // longer in the project registry (which drops a project unseen for 90 days), so a project
 // with delegation off, which has only claims, is swept too. Settings and personas are never
 // dropped, nor anything of the session's own project, nor a project with no time to go by.
-// Best effort: a key that cannot be read or removed is left.
+// The notification records (`notified:<list file>`) are keyed by a list, not a root, and are not
+// swept here: they are small and bounded. Best effort: a key that cannot be read or removed is left.
 export async function forgetStale($: EngineInterface, root: string, now: number): Promise<void> {
   const PREFIXES = ['log:', 'verdicts:', 'lock:', 'opinions:']
   const CLAIMS = ['nudged:', 'digest:']

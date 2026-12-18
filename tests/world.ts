@@ -52,6 +52,18 @@ export function session(on: On, initial?: string, now?: number) {
     notifies: [] as Array<{ text: string; title?: string; key?: string; store: Record<string, unknown> }>,
     cancels: [] as string[],
     isNotifyFailing: false,
+    // Set, taking a notification back fails (and is not recorded in `cancels`).
+    isCancelFailing: false,
+    // Every take-back asked for, failed or not.
+    cancelCalls: 0,
+    // What a take-back that does not fail answers: `isSent` false is a surface with no client to hand it to.
+    cancelSent: true,
+    // Set, a notification waits for it before it is answered, as a slow channel would.
+    notifyHold: undefined as Promise<void> | undefined,
+    // Set, a store write to a key it says yes to fails.
+    storeSetFails: undefined as undefined | ((key: string) => boolean),
+    // Set, every `fs.exists` waits for it, as a disk that never answers would.
+    existsHold: undefined as Promise<void> | undefined,
     // How often git was run, and switches that make the file fail.
     runs: 0,
     isUnreadable: false,
@@ -113,16 +125,19 @@ export function session(on: On, initial?: string, now?: number) {
 
     return { value: undefined }
   })
-  on('ui.notify', (_, e) => {
+  on('ui.notify', async (_, e) => {
     world.notifies.push({ text: e.text, title: e.title, key: e.key, store: JSON.parse(JSON.stringify(world.store)) as Record<string, unknown> })
+    if (world.notifyHold !== undefined) await world.notifyHold
     if (world.isNotifyFailing) throw new Error('notify failed')
 
     return { value: { isSent: true as const, channel: 'client' as const } }
   })
   on('ui.cancelNotify', (_, e) => {
+    world.cancelCalls += 1
+    if (world.isCancelFailing) throw new Error('cancel failed')
     world.cancels.push(e.key)
 
-    return { value: { isSent: true } }
+    return { value: { isSent: world.cancelSent } }
   })
   on('ui.status', (_, e) => {
     world.statuses.push(e.text)
@@ -167,7 +182,12 @@ export function session(on: On, initial?: string, now?: number) {
 
     return { value: world.text }
   })
-  on('fs.exists', (_, e) => ({ value: e.path === FILE ? world.readFailure !== undefined || (!world.isUnreadable && world.text !== undefined) : world.files[e.path] !== undefined }))
+  // Asked with `in`, so a test that counts the reads of a file (a getter on `files`) counts reads only.
+  on('fs.exists', async (_, e) => {
+    if (world.existsHold !== undefined) await world.existsHold
+
+    return { value: e.path === FILE ? world.readFailure !== undefined || (!world.isUnreadable && world.text !== undefined) : e.path in world.files }
+  })
   on('fs.write', (_, e) => {
     if (world.isUnwritable) throw new Error('EACCES')
     if (e.path === FILE) world.text = e.text
@@ -189,6 +209,7 @@ export function session(on: On, initial?: string, now?: number) {
     return { value }
   })
   on('store.set', (_, e) => {
+    if (world.storeSetFails?.(e.key)) throw new Error('store write failed')
     world.store[e.key] = e.value
 
     return { value: undefined }

@@ -3,7 +3,7 @@ import type { EngineInterface } from 'claude-code'
 import type { ActionItem, LogEntry } from '../types'
 import { ageOf, daysOf, isOpen } from './format'
 import { LOG_LIMIT, readLog } from './log'
-import { VIEW_PROJECTS, allItems, arranged, cleanText, clip, displayOf, isPath, isTime, loadProjects } from './projects'
+import { VIEW_PROJECTS, allItems, cleanText, clip, displayOf, isPath, isTime, shownProjects } from './projects'
 
 // Items that have waited too long, and the last day's digest: all read from the list files
 // (by the bounded read) and the decision logs in the store. Nothing here writes a list,
@@ -205,14 +205,16 @@ async function logOf($: EngineInterface, root: string): Promise<LogEntry[]> {
   }
 }
 
-// The digest of every registered project (this one first, at most VIEW_PROJECTS), over the
-// last 24 hours. Each list is read once by the bounded read, each log once from the store.
-export async function buildDigest($: EngineInterface, current: string, now: number): Promise<{ projects: DigestProject[]; moreProjects: number }> {
-  const order = arranged(await loadProjects($), current)
+// The digest of the projects the all-projects view shows (this one first, at most VIEW_PROJECTS;
+// another project whose list does not exist is left out), over the last 24 hours. Each list is
+// read once by the bounded read, each log once from the store. This project's list not made yet
+// is not unreadable: it holds nothing, and its log still counts.
+export async function buildDigest($: EngineInterface, current: string, now: number, currentFile?: string): Promise<{ projects: DigestProject[]; moreProjects: number }> {
+  const { order } = await shownProjects($, current, currentFile)
   const shown = order.slice(0, VIEW_PROJECTS)
   const projects = await Promise.all(
-    shown.map(async ({ root, file, isCurrent }): Promise<DigestProject> => {
-      const [items, log] = await Promise.all([allItems($, file, MAX_LIST_ITEMS), logOf($, root)])
+    shown.map(async ({ root, file, isCurrent, isMissing }): Promise<DigestProject> => {
+      const [items, log] = await Promise.all([isMissing ? [] : allItems($, file, MAX_LIST_ITEMS), logOf($, root)])
       const w = windowOf(items, log, now)
       const isQuiet = w.asked.length + w.answered.length + w.overturned.length + w.delegate.runs + w.delegate.comments === 0
 

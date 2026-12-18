@@ -140,6 +140,8 @@ export function fakeEngine(
 
       return text
     },
+    // A file is a key of `files`; a folder is any key below it.
+    exists: async (path: string) => fake.files[path] !== undefined || Object.keys(fake.files).some(key => key.startsWith(`${path.replace(/\/$/, '')}/`)),
     // The entries directly in `path`: a file is a key there, a folder any key below it.
     list: async (path: string) => {
       const prefix = `${path.replace(/\/$/, '')}/`

@@ -81,14 +81,17 @@ test('/attention all lists every registered project with counts, the current one
   const at = (text: string) => all.indexOf(text)
   expect(at('proj (this project)')).toBeGreaterThan(0)
   expect(at('2 waiting')).toBe(at('proj (this project)') + 1)
-  expect(all).toContain('1. decision  Which database for the cache?  2d')
-  expect(all).toContain('2. blocked  Need the production password')
+  // Blocked first, as the pane lists them.
+  expect(all).toContain('1. blocked  Need the production password')
+  expect(all).toContain('2. decision  Which database for the cache?  2d')
   expect(at('payments-api')).toBeGreaterThan(at('proj (this project)'))
   expect(at('1 waiting')).toBe(at('payments-api') + 1)
   expect(at(OTHER)).toBe(at('payments-api') + 2)
   expect(all).toContain('1. sign-off  Approve the release notes  1d')
   expect(all).not.toContain('Done already')
-  expect(at('old-site')).toBeGreaterThan(at('payments-api'))
+  // Its list was never made: it is left out, not shown as unreadable.
+  expect(all).not.toContain('old-site')
+  expect(all).not.toContain('list unreadable')
   // The current project's path is not drawn: only the others name where they are.
   expect(all).not.toContain('/proj')
   // No item has a button: the view is read-only.
@@ -283,7 +286,11 @@ test('the bottom line names the way to answer', async ($, on) => {
   // Seven open items in another project, and 22 other projects: 5 items and 20 projects are drawn.
   world.files[OTHER_FILE] = list(...Array.from({ length: 7 }, (_, n) => item(`i${n}`, 'review', `Item ${n}`)))
   const many: Record<string, unknown> = { ...(world.store.projects as object) }
-  for (let n = 0; n < 22; n += 1) many[`/many/p${n}`] = { file: `/many/p${n}.json`, at: iso(NOW - 10 * MINUTE - n * 1000) }
+  world.files[OLD_FILE] = '[]'
+  for (let n = 0; n < 22; n += 1) {
+    many[`/many/p${n}`] = { file: `/many/p${n}.json`, at: iso(NOW - 10 * MINUTE - n * 1000) }
+    world.files[`/many/p${n}.json`] = '[]'
+  }
   world.store.projects = many
   await $.session.start(START)
   await world.clock.settle()
@@ -297,5 +304,91 @@ test('the bottom line names the way to answer', async ($, on) => {
   expect(all[all.indexOf('payments-api') + 1]).toBe('7 waiting')
   // This project, payments-api, old-site and 22 more: 25, of which 20 are drawn.
   expect(all).toContain('+ 5 more projects')
+  await ui.unmount()
+})
+
+// Final review wave.
+
+test('I1: a list never created: this project says nothing waiting, others are left out and uncounted', async ($, on) => {
+  const world = session(on, undefined, NOW)
+  world.store.projects = {
+    [OTHER]: { file: OTHER_FILE, at: iso(NOW - MINUTE) },
+    [OLD]: { file: OLD_FILE, at: iso(NOW - 2 * MINUTE) },
+  }
+  world.files[OTHER_FILE] = list(item('notes', 'sign-off', 'Approve the release notes'))
+  await $.session.start(START)
+  await world.clock.settle()
+  // Not registered while its list does not exist.
+  expect(Object.keys(world.store.projects as object).sort()).toEqual([OLD, OTHER].sort())
+  expect(world.statuses.at(-1)).toBe('1 in other projects')
+  const { ui } = await opened($, world)
+  const all = await texts(ui)
+
+  expect(all[all.indexOf('proj (this project)') + 1]).toBe('nothing waiting')
+  expect(all).toContain('payments-api')
+  expect(all).not.toContain('old-site')
+  expect(all).not.toContain('list unreadable')
+  await ui.unmount()
+
+  // The first item makes the list: the next refresh registers the project.
+  world.text = list(item('b', 'blocked', 'Need it'))
+  await world.clock.advance(5000)
+  expect((world.store.projects as Record<string, { file: string }>)['/proj']?.file).toBe(FILE)
+})
+
+test('H2: /attention all answers though checking that the list exists never does', async ($, on) => {
+  const world = world0(on)
+  await $.session.start(START)
+  await world.clock.settle()
+  world.existsHold = new Promise<void>(() => undefined)
+  let said: { text?: string } | undefined
+  void $.command.run(run('all')).then(one => {
+    said = one
+  })
+  for (let n = 0; n < 4 && said === undefined; n++) await world.clock.advance(3000)
+  expect(said?.text).toBe('All projects opened in the attention pane.')
+})
+
+// PR #4 review wave.
+
+test('G5: a count that fails is tried again on the next refresh', async ($, on) => {
+  const world = world0(on)
+  let isFailing = true
+  world.storeHold = key => (isFailing && key === 'projects' ? Promise.reject(new Error('store unavailable')) : undefined)
+  await $.session.start(START)
+  await world.clock.settle()
+  expect(world.statuses.at(-1)).toBe('2 waiting on you')
+  isFailing = false
+  await world.clock.advance(5000)
+  expect(world.statuses.at(-1)).toBe('2 waiting on you · 1 in other projects')
+})
+
+test('G7: a project list that cannot be read says so, and the next refresh recovers', async ($, on) => {
+  const world = world0(on)
+  await $.session.start(START)
+  await world.clock.settle()
+  let isFailing = true
+  world.storeHold = key => (isFailing && key === 'projects' ? Promise.reject(new Error('store unavailable')) : undefined)
+  const { ui } = await opened($, world)
+  expect(await texts(ui)).toContain('Could not read the project list.')
+  expect(await texts(ui)).not.toContain('No project is registered yet.')
+  isFailing = false
+  await world.clock.advance(5000)
+  expect(await texts(ui)).not.toContain('Could not read the project list.')
+  expect(await texts(ui)).toContain('payments-api')
+  await ui.unmount()
+})
+
+test('G8: a list path that changed is drawn from the new path at the first refresh', async ($, on) => {
+  const world = world0(on)
+  await $.session.start(START)
+  await world.clock.settle()
+  const { ui } = await opened($, world)
+  // Another session wrote an older path for this project.
+  world.store.projects = { ...(world.store.projects as object), '/proj': { file: '/old/list.json', at: iso(NOW - 2 * 60 * MINUTE) } }
+  await world.clock.advance(5000)
+  const all = await texts(ui)
+  expect(all[all.indexOf('proj (this project)') + 1]).toBe('2 waiting')
+  expect((world.store.projects as Record<string, { file: string }>)['/proj']?.file).toBe(FILE)
   await ui.unmount()
 })

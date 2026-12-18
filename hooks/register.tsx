@@ -4,15 +4,15 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { ActionItem, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, ageOf, clean, formatOf, isEntry, isOpen, parse, plural, readAnswer, text } from './format'
 import { markOverturned } from './log'
-import { configureNotify, kickNotify, noteActivity, noteSessionStart, noteTurn, watchActivity } from './notify'
+import { OWNER_ORIGINS, configureNotify, kickNotify, noteActivity, noteSessionStart, noteTurn, startNotify, watchActivity } from './notify'
 import { hash } from './opinion'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
-import { type By, type RouterDeps, changeDelegation, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
+import { type By, type RouterDeps, changeDelegation, isOwnersNow, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
 import { closeAll, drawAll, openAll, refreshAll } from './all-projects'
 import { configureDaily, kickDaily, resetDaily } from './digest-daily'
 import { closeDigest, drawDigest, openDigest, refreshDigest } from './digest-view'
-import { countOthers, loadProjects, registerProject } from './projects'
-import { STALE_MARK, configureStale, kickStale, staleHeader, waitingStale } from './stale'
+import { countOthers, isMissing, loadProjects, registerProject } from './projects'
+import { STALE_MARK, configureStale, kickStale, staleHeader, startStale, waitingStale } from './stale'
 import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
 
 const PANE = 'attention'
@@ -176,6 +176,8 @@ let known: Set<string> | undefined
 // session's clock) the count was last asked for. Set again at each session start.
 let others = 0
 let othersAt: number | undefined
+// A count under way: another is not started beside it.
+let isCounting = false
 
 // The status line: what waits on the person, what waits in other projects, and the delegation mode when it is on.
 function statusOf(waiting: number): string | undefined {
@@ -190,7 +192,11 @@ function statusOf(waiting: number): string | undefined {
 // registry itself is written at most once an hour. A store that fails changes nothing here.
 async function registerHere($: EngineInterface, file: string): Promise<void> {
   try {
-    await registerProject($, await projectRoot($), await sourceOf($, file))
+    const source = await sourceOf($, file)
+    // A project is registered once its list exists: until then it has nothing to show elsewhere.
+    // Bounded: a disk that never answers counts as the list being there (the view then shows it unreadable).
+    if (await isMissing($, source)) return
+    await registerProject($, await projectRoot($), source)
   } catch {
     // the next refresh says it again
   }
@@ -200,17 +206,22 @@ async function registerHere($: EngineInterface, file: string): Promise<void> {
 // line again only when the count changed. With no other project registered nothing is
 // read. A count that fails leaves the last one standing.
 async function countElsewhere($: EngineInterface, file: string): Promise<void> {
+  if (isCounting) return
+  isCounting = true
   let next: number
   try {
     const now = await $.clock.now()
     if (othersAt !== undefined && now - othersAt < COUNT_MS) return
-    othersAt = now
     const here = await projectRoot($)
     const mine = await sourceOf($, file)
     const isAlone = [...(await loadProjects($))].every(([key, entry]) => key === here || entry.file === mine)
     next = isAlone ? 0 : await countOthers($, here)
+    // Only a count that worked waits its minute: one that failed is tried on the next refresh.
+    othersAt = now
   } catch {
     return
+  } finally {
+    isCounting = false
   }
   if (next === others) return
   others = next
@@ -220,16 +231,19 @@ async function countElsewhere($: EngineInterface, file: string): Promise<void> {
 // What the projects need of each refresh: the registry kept, the all-projects view read
 // again while it is open (nothing while it is closed), and the count. Never throws.
 async function refreshProjects($: EngineInterface, file: string): Promise<void> {
-  await Promise.all([
-    registerHere($, file),
-    projectRoot($)
-      .then(here => refreshAll($, here))
-      .catch(() => undefined),
-    projectRoot($)
-      .then(here => refreshDigest($, here))
-      .catch(() => undefined),
-    countElsewhere($, file).catch(() => undefined),
-  ])
+  // The views are read after this session's own registration, so they draw the list path just written.
+  const view = async () => {
+    await registerHere($, file)
+    await Promise.all([
+      projectRoot($)
+        .then(async here => refreshAll($, here, await sourceOf($, file)))
+        .catch(() => undefined),
+      projectRoot($)
+        .then(async here => refreshDigest($, here, await sourceOf($, file)))
+        .catch(() => undefined),
+    ])
+  }
+  await Promise.all([view(), countElsewhere($, file).catch(() => undefined)])
   kickDaily($, { root: () => projectRoot($), file: () => sourceOf($, file) })
 }
 
@@ -299,11 +313,10 @@ function setupDeps($: EngineInterface, file: string, isTelling: boolean): SetupD
   }
 }
 
-// Where a run of the command came from that is the owner's own: typed at the
-// terminal, or sent from their phone or Slack. A plugin, a peer session, the
+// OWNER_ORIGINS (kept in notify.ts) is where a run of the command came from that is
+// the owner's own: typed at the terminal, or sent from their phone or Slack. A plugin, a peer session, the
 // model's own channels and an SDK host (whose prompt may be built from untrusted
 // text) cannot change the mode.
-const OWNER_ORIGINS = ['composer', 'bridge', 'slack-ping']
 const MODES = ['off', 'partial', 'full'] as const
 const SETTINGS_UNSAVED = 'Delegation settings could not be saved.'
 
@@ -314,7 +327,13 @@ async function refresh($: EngineInterface, file: string): Promise<void> {
     await reload($, file)
   } finally {
     kickRouting()
-    kickNotify($, { root: () => projectRoot($), board: () => read($, board) })
+    kickNotify($, {
+      root: () => projectRoot($),
+      file: () => sourceOf($, file),
+      board: () => read($, board),
+      isThere: () => sourceOf($, file).then(source => $.fs.exists(source)),
+      isOwners: item => projectRoot($).then(here => isOwnersNow($, here, item)),
+    })
     kickStale($, { root: () => projectRoot($), board: () => read($, board) })
   }
 }
@@ -900,6 +919,9 @@ export const register: Register = (on, options) => {
     // before any routing pass can judge them. Nothing here is waited for.
     startRouting($, routerDeps($, file, isTelling))
     startSetup($)
+    // The reset first: the seed below must outlive it, or absence counts from the first read.
+    startNotify()
+    startStale()
     others = 0
     othersAt = undefined
     resetDaily()
@@ -960,7 +982,7 @@ export const register: Register = (on, options) => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
-      await noteTurn($)
+      noteTurn($)
       before = openIds(await rawList($, file))
       isCaptureTurn = isCapturePending
       isCapturePending = false
@@ -996,7 +1018,7 @@ export const register: Register = (on, options) => {
   // Where the ring goes is recorded, never decided: the move always goes on.
   on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
     try {
-      if (e.origin.kind === 'person') await noteActivity($)
+      if (e.origin.kind === 'person') void noteActivity($)
       const owner = e.element === undefined ? null : ownerOf(e.element, (await read($, board)).items)
       if ((await read($, focused)) !== owner) await update($, focused, () => owner)
     } catch {
@@ -1025,7 +1047,7 @@ export const register: Register = (on, options) => {
       await closeAll($)
       // Registered first, so this project is among those read even on a session's first minute.
       await registerHere($, file)
-      await openDigest($, await projectRoot($))
+      await openDigest($, await projectRoot($), await sourceOf($, file))
       await $.ui.open({ id: PANE, title: TITLE })
 
       return { text: 'Digest opened in the attention pane.' }
@@ -1035,7 +1057,7 @@ export const register: Register = (on, options) => {
       await closeDigest($)
       // Registered first, so this project is among those read even on a session's first minute.
       await registerHere($, file)
-      await openAll($, await projectRoot($))
+      await openAll($, await projectRoot($), await sourceOf($, file))
       await $.ui.open({ id: PANE, title: TITLE })
 
       return { text: 'All projects opened in the attention pane.' }

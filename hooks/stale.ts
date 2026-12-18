@@ -68,9 +68,22 @@ let wasStale: boolean | undefined
 // One pass at a time, so a take-back cannot overtake the reminder it takes back.
 let pass: Promise<void> = Promise.resolve()
 
-async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
+// What a pass needs of the mod: the project, and the list as the pane last read it.
+export type StaleDeps = Pick<NotifyDeps, 'root' | 'board'>
+
+// A session started (again): what it knew of the day and of the list starts over, as the
+// notifications' does (startNotify); the claim in the store decides. A pass under way finishes.
+export function startStale(): void {
+  triedDay = undefined
+  wasStale = undefined
+  pass = pass.catch(() => undefined)
+}
+
+async function step($: EngineInterface, deps: StaleDeps): Promise<void> {
   const state = await deps.board()
-  // A list that could not be parsed says nothing about what is stale.
+  // A list that could not be parsed says nothing about what is stale. One that is not there
+  // holds nothing (the board is empty): nothing is stale and nothing is sent, as phase 3 treats
+  // a missing list as nothing waiting; only a clean read takes a reminder back.
   if (state.error === 'invalid') return
   const [root, now] = await Promise.all([deps.root(), $.clock.now()])
   const stale = waitingStale(state.items, now)
@@ -104,6 +117,6 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
 }
 
 // Run after every read of the list; never waited for, and never throws.
-export function kickStale($: EngineInterface, deps: NotifyDeps): void {
+export function kickStale($: EngineInterface, deps: StaleDeps): void {
   pass = pass.then(() => step($, deps)).catch(() => undefined)
 }

@@ -3,9 +3,10 @@ import type { EngineInterface, Elements } from 'claude-code'
 
 import type { DigestView } from '../types'
 import { type DigestProject, buildDigest } from './digest'
+import { plural } from './format'
 import { cleanText } from './projects'
 
-// The digest view: the last 24 hours of every registered project, drawn in place of the list
+// The digest view: the last 24 hours of the projects the all-projects view shows, drawn in place of the list
 // while it is open. Read-only: it reads the lists (bounded) and the logs in the store, and draws.
 // The atom holds only what is drawn, already cleaned, never a raw root or file. Null while closed.
 
@@ -23,8 +24,6 @@ const dateOf = (now: number): string => {
 
   return `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}`
 }
-
-const plural = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
 
 // A section of titles: `none`, or the count, at most five titles, then `+ N more`.
 const section = (label: string, titles: string[], more: number): string => {
@@ -74,9 +73,10 @@ function drawnOf(p: DigestProject): NonNullable<DigestView>['projects'][number] 
   return { ...base, ...(isUnreadable ? { status: 'list unreadable' as const } : {}), lines: lines.map(cleanText) }
 }
 
-async function snapshot($: EngineInterface, current: string): Promise<NonNullable<DigestView>> {
+// `current` is this session's root and `file` its list.
+async function snapshot($: EngineInterface, current: string, file: string): Promise<NonNullable<DigestView>> {
   const now = await $.clock.now()
-  const { projects, moreProjects } = await buildDigest($, current, now)
+  const { projects, moreProjects } = await buildDigest($, current, now, file)
 
   return { header: `Daily digest · ${dateOf(now)}`, projects: projects.map(drawnOf), moreProjects }
 }
@@ -86,22 +86,26 @@ export async function closeDigest($: EngineInterface): Promise<void> {
 }
 
 // Opens the view and reads the projects once; a read that fails leaves it open and empty.
-export async function openDigest($: EngineInterface, current: string): Promise<void> {
+export async function openDigest($: EngineInterface, current: string, file: string): Promise<void> {
   if ((await read($, digestView)) === null) {
     const now = await $.clock.now()
     await update($, digestView, () => ({ header: `Daily digest · ${dateOf(now)}`, projects: [], moreProjects: 0 }))
   }
-  await refreshDigest($, current)
+  await refreshDigest($, current, file)
 }
 
 // Reads again while the view is open; nothing at all while it is closed. A read that ends
 // after the view closed does not open it again.
-export async function refreshDigest($: EngineInterface, current: string): Promise<void> {
+export async function refreshDigest($: EngineInterface, current: string, file: string): Promise<void> {
   if ((await read($, digestView)) === null) return
   let next: NonNullable<DigestView>
   try {
-    next = await snapshot($, current)
+    next = await snapshot($, current, file)
   } catch {
+    // Nothing read yet: the view says the projects could not be read, not that none is
+    // registered (as the all-projects view does). A view already drawn stays as it was.
+    await update($, digestView, now => (now === null || now.projects.length > 0 ? now : { ...now, isUnread: true as const }))
+
     return
   }
   await update($, digestView, now => (now === null ? null : next))
@@ -116,7 +120,7 @@ export async function drawDigest($: EngineInterface, table: Table) {
   return (
     <Box flexDirection="column">
       <Text bold>{view.header}</Text>
-      {view.projects.length === 0 && <Text dimColor>No project is registered yet.</Text>}
+      {view.projects.length === 0 && <Text dimColor>{view.isUnread ? 'Could not read the project list.' : 'No project is registered yet.'}</Text>}
       {view.projects.map(project => (
         <Box flexDirection="column" marginTop={1}>
           <Box flexDirection="row" columnGap={2}>

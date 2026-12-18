@@ -54,7 +54,8 @@ const LOG = [
   entry('o2', { route: 'opinion' }),
 ]
 
-// This project with activity, one quiet project, one whose list is not there, and one busy one.
+// This project with activity, one quiet project, one whose list is not there (left out, as the
+// all-projects view leaves it out), and one busy one.
 function world0(on: Parameters<typeof session>[0], now = NOW, text: string | undefined = MINE): World {
   const world = session(on, text, now)
   world.store.projects = {
@@ -138,10 +139,10 @@ test('the view shows asked, answered by you / delegate / rule, overturned, deleg
     'Delegate: 4 runs · 1 escalated · 0 failed · 1 timed out · 2 comments asked for',
     `Waiting longest: Approve the release notes · ${ageOf('2026-12-14', NOW)}`,
   ])
-  // Every registered project, this one first; the others name where they are.
+  // Every registered project with a list, this one first; the others name where they are.
   expect(at('payments-api')).toBeGreaterThan(mine)
-  expect(at('old-site')).toBeGreaterThan(at('payments-api'))
-  expect(at('busy')).toBeGreaterThan(at('old-site'))
+  expect(at('old-site')).toBe(-1)
+  expect(at('busy')).toBeGreaterThan(at('payments-api'))
   expect(all[at('busy') + 1]).toBe(BUSY)
   // At most 5 titles a section, then + N more; an empty section says none.
   expect(all.slice(at('busy') + 2, at('busy') + 7)).toEqual([
@@ -171,9 +172,9 @@ test('a quiet project is one line; an unreadable list says so, unreadable drawn 
   const at = (text: string) => all.indexOf(text)
 
   // Quiet: the name and `quiet` on one line, its path, and the next project straight after.
-  expect(all.slice(at('payments-api'), at('payments-api') + 4)).toEqual(['payments-api', 'quiet', OTHER, 'old-site'])
-  // Not there and nothing logged: unreadable, never quiet, on one line, with its path.
-  expect(all.slice(at('old-site'), at('old-site') + 4)).toEqual(['old-site', 'list unreadable', OLD, 'busy'])
+  expect(all.slice(at('payments-api'), at('payments-api') + 4)).toEqual(['payments-api', 'quiet', OTHER, 'busy'])
+  // Another project whose list is not there is left out, not drawn unreadable.
+  expect(at('old-site')).toBe(-1)
   // Unreadable with log activity: says so, and draws only the log sections it has.
   expect(all.slice(at('broken'), at('broken') + 5)).toEqual(['broken', 'list unreadable', BROKEN, 'Overturned (1): Overturned there', 'Delegate: 1 run · 0 escalated · 0 failed · 0 timed out · 0 comments asked for'])
   expect(all.filter(one => one === 'quiet')).toHaveLength(1)
@@ -240,7 +241,10 @@ test('the bottom line reads Nothing here is sent to Claude.', async ($, on) => {
   const world = world0(on)
   // 22 more projects: 20 are drawn.
   const many: Record<string, unknown> = { ...(world.store.projects as object) }
-  for (let n = 0; n < 22; n += 1) many[`/many/p${n}`] = { file: `/many/p${n}.json`, at: iso(NOW - 10 * MINUTE - n * 1000) }
+  for (let n = 0; n < 22; n += 1) {
+    many[`/many/p${n}`] = { file: `/many/p${n}.json`, at: iso(NOW - 10 * MINUTE - n * 1000) }
+    world.files[`/many/p${n}.json`] = '[]'
+  }
   world.store.projects = many
   await $.session.start(START)
   await world.clock.settle()
@@ -248,8 +252,8 @@ test('the bottom line reads Nothing here is sent to Claude.', async ($, on) => {
   const all = await texts(ui)
 
   expect(all.at(-1)).toBe(BOTTOM)
-  // This project, three others and 22 more: 26, of which 20 are drawn.
-  expect(all).toContain('+ 6 more projects')
+  // This project, two others with a list (old-site has none) and 22 more: 25, of which 20 are drawn.
+  expect(all).toContain('+ 5 more projects')
   await ui.unmount()
 })
 
@@ -526,4 +530,16 @@ test('the notification title cleans and clips a hostile project name', () => {
   expect(said.title.startsWith('Daily digest · ev [31mil')).toBe(true)
   expect(said.title.length).toBeLessThanOrEqual('Daily digest · '.length + 60)
   expect(said.text).toBe('1 asked, 2 answered (1 by delegates), 0 overturned')
+})
+
+test('this project with no list yet is drawn first, quiet rather than unreadable', { options: { digestDaily: false } }, async ($, on) => {
+  const world = session(on, undefined, NOW)
+  await $.session.start(START)
+  await world.clock.settle()
+  const { ui } = await opened($, world)
+  const all = await texts(ui)
+
+  expect(all.slice(0, 3)).toEqual(['Daily digest · Fri 18 Dec', 'proj (this project)', 'quiet'])
+  expect(all).not.toContain('list unreadable')
+  await ui.unmount()
 })
