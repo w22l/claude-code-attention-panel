@@ -4,6 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { ActionItem, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, ageOf, clean, formatOf, isEntry, isOpen, parse, readAnswer, text } from './format'
 import { markOverturned } from './log'
+import { configureNotify, kickNotify, noteActivity, noteTurn, watchActivity } from './notify'
 import { hash } from './opinion'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
 import { type By, type RouterDeps, changeDelegation, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
@@ -308,6 +309,7 @@ async function refresh($: EngineInterface, file: string): Promise<void> {
     await reload($, file)
   } finally {
     kickRouting()
+    kickNotify($, { root: () => projectRoot($), board: () => read($, board) })
   }
 }
 
@@ -825,6 +827,8 @@ export const register: Register = (on, options) => {
   const isTelling = options.tellClaude !== false
   const isInstructing = options.instructClaude !== false
   const isAutoCapturing = options.autoCapture === true
+  configureNotify(options)
+  watchActivity(on, PANE)
 
   // The open items when the turn began, and whether this turn is the mod's own
   // capture request (which must never raise another). The request is marked
@@ -946,6 +950,7 @@ export const register: Register = (on, options) => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      await noteTurn($)
       before = openIds(await rawList($, file))
       isCaptureTurn = isCapturePending
       isCapturePending = false
@@ -981,6 +986,7 @@ export const register: Register = (on, options) => {
   // Where the ring goes is recorded, never decided: the move always goes on.
   on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
     try {
+      if (e.origin.kind === 'person') await noteActivity($)
       const owner = e.element === undefined ? null : ownerOf(e.element, (await read($, board)).items)
       if ((await read($, focused)) !== owner) await update($, focused, () => owner)
     } catch {

@@ -47,6 +47,11 @@ export function session(on: On, initial?: string, now?: number) {
     focuses: [] as Array<{ element?: string; requestId: string }>,
     toasts: [] as string[],
     statuses: [] as Array<string | undefined>,
+    // The native notifications the mod raised, with the store as it stood when each was asked for,
+    // and the ones it took back by key. Set, a notification fails as a refused hook does.
+    notifies: [] as Array<{ text: string; title?: string; key?: string; store: Record<string, unknown> }>,
+    cancels: [] as string[],
+    isNotifyFailing: false,
     // How often git was run, and switches that make the file fail.
     runs: 0,
     isUnreadable: false,
@@ -107,6 +112,17 @@ export function session(on: On, initial?: string, now?: number) {
     world.toasts.push(e.text)
 
     return { value: undefined }
+  })
+  on('ui.notify', (_, e) => {
+    world.notifies.push({ text: e.text, title: e.title, key: e.key, store: JSON.parse(JSON.stringify(world.store)) as Record<string, unknown> })
+    if (world.isNotifyFailing) throw new Error('notify failed')
+
+    return { value: { isSent: true as const, channel: 'client' as const } }
+  })
+  on('ui.cancelNotify', (_, e) => {
+    world.cancels.push(e.key)
+
+    return { value: { isSent: true } }
   })
   on('ui.status', (_, e) => {
     world.statuses.push(e.text)
