@@ -39,7 +39,24 @@ const delegateLine = ({ runs, escalated, failed, timedOut, comments }: DigestPro
     ? 'Delegate: none'
     : `Delegate: ${plural(runs, 'run', 'runs')} · ${escalated} escalated · ${failed} failed · ${timedOut} timed out · ${plural(comments, 'comment', 'comments')} asked for`
 
-// What is drawn of one project. Quiet: one line. An unreadable list says so (in preference to
+// Answered: the count by who answered, over every answer in the window (`by you` and `by a rule`
+// always), then at most five titles and `+ N more` on the next line.
+function answeredLines(p: DigestProject): string[] {
+  const total = p.answered.length + p.moreAnswered
+  if (total === 0) return ['Answered: none']
+  const { you, rule, delegates, otherDelegates } = p.answeredBy
+  const by = [
+    `by you ${you}`,
+    ...delegates.map(one => `${one.persona === '' ? 'by a delegate' : `by delegate ${one.persona}`} ${one.count}`),
+    ...(otherDelegates > 0 ? [`+ ${otherDelegates} by other delegates`] : []),
+    `by a rule ${rule}`,
+  ]
+  const titles = [...p.answered.map(one => one.title), ...(p.moreAnswered > 0 ? [`+ ${p.moreAnswered} more`] : [])]
+
+  return [`Answered (${total}): ${by.join(' · ')}`, titles.join(' · ')]
+}
+
+// What is drawn of one project. Quiet: one line (and, for another project, its path). An unreadable list says so (in preference to
 // quiet) and draws only the log sections that hold something: `none` from a list never read would mislead.
 function drawnOf(p: DigestProject): NonNullable<DigestView>['projects'][number] {
   const isUnreadable = p.error === 'unreadable'
@@ -48,7 +65,7 @@ function drawnOf(p: DigestProject): NonNullable<DigestView>['projects'][number] 
   const lines: string[] = []
   if (!isUnreadable) {
     lines.push(section('Asked', p.asked, p.moreAsked))
-    lines.push(section('Answered', p.answered.map(one => `${one.title} (by ${one.by})`), p.moreAnswered))
+    lines.push(...answeredLines(p))
   }
   if (!isUnreadable || p.overturned.length > 0) lines.push(section('Overturned', p.overturned, p.moreOverturned))
   if (!isUnreadable || p.delegate.runs + p.delegate.comments > 0) lines.push(delegateLine(p.delegate))
@@ -112,7 +129,7 @@ export async function drawDigest($: EngineInterface, table: Table) {
               </Box>
             )}
           </Box>
-          {!project.isCurrent && project.lines.length > 0 && <Text dimColor>{project.path}</Text>}
+          {!project.isCurrent && <Text dimColor>{project.path}</Text>}
           {project.lines.map(line => (
             <Text>{line}</Text>
           ))}

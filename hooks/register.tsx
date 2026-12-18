@@ -4,7 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { ActionItem, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
 import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, ageOf, clean, formatOf, isEntry, isOpen, parse, readAnswer, text } from './format'
 import { markOverturned } from './log'
-import { configureNotify, kickNotify, noteActivity, noteTurn, watchActivity } from './notify'
+import { configureNotify, kickNotify, noteActivity, noteSessionStart, noteTurn, watchActivity } from './notify'
 import { hash } from './opinion'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
 import { type By, type RouterDeps, changeDelegation, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
@@ -902,6 +902,7 @@ export const register: Register = (on, options) => {
     others = 0
     othersAt = undefined
     resetDaily()
+    await noteSessionStart($).catch(() => undefined)
     // The start waits for the first read, but not for long: a slow disk or a
     // slow git must not hold the session up. The pane and the timer wait for
     // the read itself.

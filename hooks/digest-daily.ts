@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
-import { DELIVER_EVERY_MS, activityFor, claimDay, digestHourOf, localDay } from './digest'
+import { DELIVER_EVERY_MS, activityFor, claimDay, claimOf, digestHourOf, localDay } from './digest'
 import { isOwnerAway } from './notify'
 import { cleanText, clip, displayOf } from './projects'
 
@@ -11,7 +11,6 @@ import { cleanText, clip, displayOf } from './projects'
 
 export const READY = 'Daily digest ready: /attention digest'
 const MAX_NAME = 60
-const DATE = /^\d{4}-\d{2}-\d{2}$/
 
 export type DailyOptions = { isOn: boolean; hour: number }
 
@@ -24,8 +23,9 @@ let options: DailyOptions = dailyOptionsOf({})
 // When this session last checked, and the day it knows is settled (claimed, here or elsewhere).
 let checkedAt: number | undefined
 let doneDay: string | undefined
-// One pass at a time.
+// One pass at a time, and at most one waiting behind it.
 let pass: Promise<void> = Promise.resolve()
+let isPassQueued = false
 
 export function configureDaily(given: Record<string, unknown>): void {
   options = dailyOptionsOf(given)
@@ -38,12 +38,11 @@ export function resetDaily(): void {
 }
 
 // Whether the store already holds a claim for this day (or a later one), by any session.
+// Read by the same rule as claimDay, so the two agree on what is a claim.
 async function isClaimed($: EngineInterface, root: string, day: string): Promise<boolean> {
-  const raw: unknown = await $.store.get(`digest:${root}`)
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return false
-  const was = (raw as Record<string, unknown>).day
+  const was = claimOf(await $.store.get(`digest:${root}`))
 
-  return typeof was === 'string' && DATE.test(was) && was >= day
+  return was !== undefined && was.day >= day
 }
 
 export const dailyText = (root: string, seen: { asked: number; answered: number; byDelegates: number; overturned: number }) => ({
@@ -67,11 +66,13 @@ async function step($: EngineInterface, deps: DailyDeps): Promise<void> {
   const seen = await activityFor($, root, await deps.file(), now)
   // A quiet window: nothing sent, nothing claimed; checked again in ten minutes.
   if (seen.asked + seen.answered + seen.overturned + seen.runs === 0) return
+  // The channel is chosen before the claim: a store that cannot say claims nothing.
+  const isAwayNow = await isOwnerAway($)
   const isMine = await claimDay($, 'digest', root, day)
   doneDay = day
   if (!isMine) return
   try {
-    if (await isOwnerAway($)) {
+    if (isAwayNow) {
       const said = dailyText(root, seen)
       await $.ui.notify(said.text, { title: said.title, key: `digest:${root}` })
     } else await $.ui.toast(READY)
@@ -80,7 +81,15 @@ async function step($: EngineInterface, deps: DailyDeps): Promise<void> {
   }
 }
 
-// Run on the routine refresh; never waited for, and never throws.
+// Run on the routine refresh; never waited for, and never throws. A kick while a pass is
+// already waiting to run adds nothing: that pass will see the same state.
 export function kickDaily($: EngineInterface, deps: DailyDeps): void {
-  pass = pass.then(() => step($, deps)).catch(() => undefined)
+  if (isPassQueued) return
+  isPassQueued = true
+  pass = pass
+    .then(async () => {
+      isPassQueued = false
+      await step($, deps)
+    })
+    .catch(() => undefined)
 }

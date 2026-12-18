@@ -17,6 +17,7 @@ export const DELIVER_EVERY_MS = 600_000
 const DAY = 86_400_000
 const MAX_TITLE = 60
 const MAX_SHOWN = 5
+const MAX_PERSONAS = 3
 const MAX_BY = 200
 const DATE = /^\d{4}-\d{2}-\d{2}$/
 const UNTITLED = '(untitled)'
@@ -86,6 +87,8 @@ export type DigestProject = {
   error?: 'unreadable'
   asked: string[]
   answered: { title: string; by: string }[]
+  // Who answered, over every answer in the window: the top delegates by count, then the rest.
+  answeredBy: AnsweredBy
   overturned: string[]
   delegate: { runs: number; escalated: number; failed: number; timedOut: number; comments: number }
   waitingLongest?: { title: string; age: string }
@@ -112,9 +115,33 @@ const byOf = (answeredBy: unknown): string => {
   return 'you'
 }
 
+export type AnsweredBy = { you: number; rule: number; delegates: Array<{ persona: string; count: number }>; otherDelegates: number }
+
+// The answers counted by who gave them: the owner, a rule, and each delegate persona (its name
+// cleaned and clipped; '' for none). At most MAX_PERSONAS personas, the most answers first (the
+// first seen among equals); the answers of the others in `otherDelegates`. The counts sum to all.
+function answeredByOf(items: ActionItem[]): AnsweredBy {
+  let you = 0
+  let rule = 0
+  const personas = new Map<string, number>()
+  for (const one of items) {
+    if (one.answeredBy === 'rule') rule += 1
+    else if (typeof one.answeredBy === 'string' && one.answeredBy.startsWith('delegate:')) {
+      const persona = clip(cleanText(one.answeredBy.slice('delegate:'.length)), MAX_TITLE)
+      personas.set(persona, (personas.get(persona) ?? 0) + 1)
+    } else you += 1
+  }
+  const ranked = [...personas].map(([persona, count], n) => ({ persona, count, n })).sort((a, b) => b.count - a.count || a.n - b.n)
+  const delegates = ranked.slice(0, MAX_PERSONAS).map(({ persona, count }) => ({ persona, count }))
+  const otherDelegates = ranked.slice(MAX_PERSONAS).reduce((sum, one) => sum + one.count, 0)
+
+  return { you, rule, delegates, otherDelegates }
+}
+
 type Window = {
   asked: string[]
   answered: { title: string; by: string }[]
+  answeredBy: AnsweredBy
   byDelegates: number
   overturned: string[]
   delegate: DigestProject['delegate']
@@ -129,6 +156,7 @@ function windowOf(items: ActionItem[] | undefined, log: LogEntry[], now: number)
   const asked = list.filter(one => typeof one.since === 'string' && days.has(one.since.slice(0, 10))).map(one => titleOf(one.title))
   const answeredItems = list.filter(one => inWindow(one.respondedAt, now))
   const answered = answeredItems.map(one => ({ title: titleOf(one.title), by: byOf(one.answeredBy) }))
+  const answeredBy = answeredByOf(answeredItems)
   const byDelegates = answeredItems.filter(one => typeof one.answeredBy === 'string' && one.answeredBy.startsWith('delegate:')).length
   const recent = log.slice(-LOG_LIMIT)
   const overturned = recent
@@ -150,7 +178,8 @@ function windowOf(items: ActionItem[] | undefined, log: LogEntry[], now: number)
   }
   let longest: { one: ActionItem; days: number } | undefined
   for (const one of list) {
-    const waited = isOpen(one) ? daysOf(one.since, now) : undefined
+    // Waiting: open and not answered (an answer not yet closed is not waiting on the owner).
+    const waited = isOpen(one) && !one.response ? daysOf(one.since, now) : undefined
     if (waited !== undefined && (longest === undefined || waited > longest.days)) longest = { one, days: waited }
   }
   const age = longest ? ageOf(longest.one.since, now) : undefined
@@ -158,6 +187,7 @@ function windowOf(items: ActionItem[] | undefined, log: LogEntry[], now: number)
   return {
     asked,
     answered,
+    answeredBy,
     byDelegates,
     overturned,
     delegate,
@@ -193,6 +223,7 @@ export async function buildDigest($: EngineInterface, current: string, now: numb
         ...(items === undefined ? { error: 'unreadable' as const } : {}),
         asked: w.asked.slice(0, MAX_SHOWN),
         answered: w.answered.slice(0, MAX_SHOWN),
+        answeredBy: w.answeredBy,
         overturned: w.overturned.slice(0, MAX_SHOWN),
         delegate: w.delegate,
         ...(w.waitingLongest ? { waitingLongest: w.waitingLongest } : {}),
@@ -225,12 +256,15 @@ type Claim = { day: string; by: string; cancelled?: true }
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 
-// A stored claim, or undefined when there is none or a hand edit left it not whole.
-async function loadClaim($: EngineInterface, name: string): Promise<Claim | undefined> {
-  const raw: unknown = await $.store.get(name)
+// A stored claim as read from the store, or undefined when there is none or a hand edit left it not whole.
+export function claimOf(raw: unknown): Claim | undefined {
   if (!isObject(raw) || typeof raw.day !== 'string' || !DATE.test(raw.day) || typeof raw.by !== 'string' || raw.by.length > MAX_BY) return undefined
 
   return { day: raw.day, by: raw.by, ...(raw.cancelled === true ? { cancelled: true as const } : {}) }
+}
+
+async function loadClaim($: EngineInterface, name: string): Promise<Claim | undefined> {
+  return claimOf(await $.store.get(name))
 }
 
 // One claim change at a time in this process, each reading the store fresh in its turn.

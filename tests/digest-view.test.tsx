@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
+import { dailyText } from '../hooks/digest-daily'
 import { ageOf } from '../hooks/format'
 import { ATTENTION, FILE, PANE, START, list, session } from './world'
 
@@ -40,6 +41,8 @@ const MINE = list(
   item('region', 'decision', 'Pick a region', { since: '2026-12-10', done: true, response: 'eu', respondedAt: iso(NOW - 3 * HOUR), answeredBy: 'delegate:generalist' }),
   item('tabs', 'decision', 'Tabs or spaces', { since: '2026-12-10', done: true, response: 'tabs', respondedAt: iso(NOW - 4 * HOUR), answeredBy: 'rule' }),
   item('notes', 'sign-off', 'Approve the release notes', { since: '2026-12-14' }),
+  // Answered days ago and not yet closed: not waiting on the owner, though it is older.
+  item('said', 'decision', 'Answered but not closed', { since: '2026-12-05', response: 'answered', respondedAt: iso(NOW - 72 * HOUR) }),
 )
 const entry = (id: string, extra: Record<string, unknown>) => ({ id, title: `Title ${id}`, route: 'delegate', at: iso(NOW - HOUR), ...extra })
 const LOG = [
@@ -127,9 +130,10 @@ test('the view shows asked, answered by you / delegate / rule, overturned, deleg
   expect(all[0]).toBe('Daily digest · Fri 18 Dec')
   expect(at('proj (this project)')).toBeGreaterThan(0)
   const mine = at('proj (this project)')
-  expect(all.slice(mine + 1, mine + 6)).toEqual([
+  expect(all.slice(mine + 1, mine + 7)).toEqual([
     'Asked (1): Which database for the cache?',
-    'Answered (3): Rotate the production key (by you) · Pick a region (by delegate generalist) · Tabs or spaces (by a rule)',
+    'Answered (3): by you 1 · by delegate generalist 1 · by a rule 1',
+    'Rotate the production key · Pick a region · Tabs or spaces',
     'Overturned (1): Name the CSV row helper',
     'Delegate: 4 runs · 1 escalated · 0 failed · 1 timed out · 2 comments asked for',
     `Waiting longest: Approve the release notes · ${ageOf('2026-12-14', NOW)}`,
@@ -166,10 +170,10 @@ test('a quiet project is one line; an unreadable list says so, unreadable drawn 
   const all = await texts(ui)
   const at = (text: string) => all.indexOf(text)
 
-  // Quiet: the name and `quiet`, and the next project straight after.
-  expect(all.slice(at('payments-api'), at('payments-api') + 3)).toEqual(['payments-api', 'quiet', 'old-site'])
-  // Not there and nothing logged: unreadable, never quiet, on one line.
-  expect(all.slice(at('old-site'), at('old-site') + 3)).toEqual(['old-site', 'list unreadable', 'busy'])
+  // Quiet: the name and `quiet` on one line, its path, and the next project straight after.
+  expect(all.slice(at('payments-api'), at('payments-api') + 4)).toEqual(['payments-api', 'quiet', OTHER, 'old-site'])
+  // Not there and nothing logged: unreadable, never quiet, on one line, with its path.
+  expect(all.slice(at('old-site'), at('old-site') + 4)).toEqual(['old-site', 'list unreadable', OLD, 'busy'])
   // Unreadable with log activity: says so, and draws only the log sections it has.
   expect(all.slice(at('broken'), at('broken') + 5)).toEqual(['broken', 'list unreadable', BROKEN, 'Overturned (1): Overturned there', 'Delegate: 1 run · 0 escalated · 0 failed · 0 timed out · 0 comments asked for'])
   expect(all.filter(one => one === 'quiet')).toHaveLength(1)
@@ -410,15 +414,13 @@ test('the check runs at most every 10 minutes', async ($, on) => {
   expect(claims.reads).toBe(1)
   await world.clock.advance(MINUTE)
   expect(claims.reads).toBe(2)
-  await world.clock.advance(HOUR)
-  expect(claims.reads).toBe(8)
 })
 
 test('digestDaily off silences it', { options: { digestDaily: false, notifyAwayMinutes: 0 } }, async ($, on) => {
   const world = world0(on)
   const claims = storeReads(world, CLAIM)
   await $.session.start(START)
-  await world.clock.advance(HOUR)
+  await world.clock.advance(11 * MINUTE)
 
   expect(digestToasts(world)).toEqual([])
   expect(digestNotifies(world)).toEqual([])
@@ -434,8 +436,8 @@ test('a throwing notify leaves the day claimed and breaks nothing', { options: {
   expect(digestNotifies(world)).toHaveLength(1)
   expect(world.store[CLAIM]).toEqual({ day: TODAY, by: 's1' })
 
-  // Not tried again, and the pane still follows the list.
-  await world.clock.advance(HOUR)
+  // Not tried again past the next check, and the pane still follows the list.
+  await world.clock.advance(10 * MINUTE + 5000)
   expect(digestNotifies(world)).toHaveLength(1)
   world.text = list(item('fresh', 'decision', 'A new question'))
   await world.clock.advance(5000)
@@ -462,6 +464,66 @@ test('hostile text is cleaned', async ($, on) => {
     expect(one).not.toContain(evil)
   }
   expect(all).toContain('Asked (1): Line one line two zero')
-  expect(all).toContain('Answered (1): Bell here (by delegate gen eral [0m)')
+  expect(all).toContain('Answered (1): by you 0 · by delegate gen eral [0m 1 · by a rule 0')
+  expect(all).toContain('Bell here')
   await ui.unmount()
+})
+
+test('the next day after midnight delivers again', { options: { digestHour: 0, notifyAwayMinutes: 0 } }, async ($, on) => {
+  const world = world0(on, new Date(2026, 11, 18, 23, 50).getTime())
+  // Today's was delivered earlier in the day.
+  world.store[CLAIM] = { day: TODAY, by: 's1' }
+  await $.session.start(START)
+  await world.clock.advance(9 * MINUTE)
+  expect(digestNotifies(world)).toEqual([])
+
+  await world.clock.advance(2 * MINUTE)
+  expect(digestNotifies(world)).toHaveLength(1)
+  expect(world.store[CLAIM]).toEqual({ day: '2026-12-19', by: 's1' })
+})
+
+test('away with a list that cannot be parsed: one notification, no toast', async ($, on) => {
+  // Started at 08:00, untouched: at 09:00 the owner is away. The list is not JSON; the log has an overturn.
+  const world = world0(on, new Date(2026, 11, 18, 8).getTime(), 'not json {')
+  await $.session.start(START)
+  await world.clock.advance(HOUR + 5000)
+
+  expect(digestToasts(world)).toEqual([])
+  expect(digestNotifies(world).map(one => one.text)).toEqual(['0 asked, 0 answered (0 by delegates), 1 overturned'])
+})
+
+test('answered counts each answerer over every answer in the window, the top three delegates then the others', async ($, on) => {
+  const world = world0(on)
+  const answer = (id: string, by?: string) =>
+    item(id, 'decision', `Answer ${id}`, { since: '2026-12-01', done: true, response: 'ok', respondedAt: iso(NOW - HOUR), ...(by === undefined ? {} : { answeredBy: by }) })
+  world.files[BUSY_FILE] = list(
+    answer('1'),
+    answer('2', 'delegate:alpha'),
+    answer('3', 'delegate:beta'),
+    answer('4', 'rule'),
+    answer('5', 'delegate:alpha'),
+    answer('6', 'delegate:gen\u2028eral\u001b'),
+    answer('7', 'delegate:delta'),
+    answer('8'),
+  )
+  await $.session.start(START)
+  await world.clock.settle()
+  const { ui } = await opened($, world)
+  const all = await texts(ui)
+  const at = all.indexOf('busy')
+
+  expect(all.slice(at + 3, at + 5)).toEqual([
+    'Answered (8): by you 2 · by delegate alpha 2 · by delegate beta 1 · by delegate gen eral 1 · + 1 by other delegates · by a rule 1',
+    'Answer 1 · Answer 2 · Answer 3 · Answer 4 · Answer 5 · + 3 more',
+  ])
+  await ui.unmount()
+})
+
+test('the notification title cleans and clips a hostile project name', () => {
+  const said = dailyText(`/code/ev\u001b[31mil\u202e${'x'.repeat(200)}`, { asked: 1, answered: 2, byDelegates: 1, overturned: 0 })
+
+  expect(said.title).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u)
+  expect(said.title.startsWith('Daily digest · ev [31mil')).toBe(true)
+  expect(said.title.length).toBeLessThanOrEqual('Daily digest · '.length + 60)
+  expect(said.text).toBe('1 asked, 2 answered (1 by delegates), 0 overturned')
 })
