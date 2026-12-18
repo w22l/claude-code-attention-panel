@@ -166,7 +166,14 @@ function windowOf(items: ActionItem[] | undefined, log: LogEntry[], now: number)
 }
 
 // A project's log, or none when the store cannot be read.
-const logOf = ($: EngineInterface, root: string): Promise<LogEntry[]> => readLog($, root).catch(() => [])
+// A function declaration: the hooks module follows $ past an import only into one.
+async function logOf($: EngineInterface, root: string): Promise<LogEntry[]> {
+  try {
+    return await readLog($, root)
+  } catch {
+    return []
+  }
+}
 
 // The digest of every registered project (this one first, at most VIEW_PROJECTS), over the
 // last 24 hours. Each list is read once by the bounded read, each log once from the store.

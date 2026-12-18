@@ -180,3 +180,13 @@ async function step($: EngineInterface, deps: NotifyDeps): Promise<void> {
 export function kickNotify($: EngineInterface, deps: NotifyDeps): void {
   pass = pass.then(() => step($, deps)).catch(() => undefined)
 }
+
+// Whether the owner counts as away now, by the same clock as the blocked-item notification:
+// this session's last activity (its start until the first pass) and the shared one. Never throws:
+// a store that cannot be read counts only this session's own record.
+export async function isOwnerAway($: EngineInterface): Promise<boolean> {
+  const now = await $.clock.now()
+  const shared = await lastActiveShared($).catch(() => undefined)
+
+  return isAway(Math.max(lastActive ?? now, shared ?? -Infinity), now, options.awayMinutes)
+}

@@ -9,6 +9,8 @@ import { hash } from './opinion'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
 import { type By, type RouterDeps, changeDelegation, kickRouting, note, requestOpinion, resume, shownMode, startRouting } from './route'
 import { closeAll, drawAll, openAll, refreshAll } from './all-projects'
+import { configureDaily, kickDaily, resetDaily } from './digest-daily'
+import { closeDigest, drawDigest, openDigest, refreshDigest } from './digest-view'
 import { countOthers, loadProjects, registerProject } from './projects'
 import { type SetupDeps, closeViews, drawViews, openLog, openSetup, startSetup } from './setup'
 
@@ -224,8 +226,12 @@ async function refreshProjects($: EngineInterface, file: string): Promise<void> 
     projectRoot($)
       .then(here => refreshAll($, here))
       .catch(() => undefined),
+    projectRoot($)
+      .then(here => refreshDigest($, here))
+      .catch(() => undefined),
     countElsewhere($, file).catch(() => undefined),
   ])
+  kickDaily($, { root: () => projectRoot($), file: () => sourceOf($, file) })
 }
 
 function announce($: EngineInterface, state: Board): void {
@@ -828,6 +834,7 @@ export const register: Register = (on, options) => {
   const isInstructing = options.instructClaude !== false
   const isAutoCapturing = options.autoCapture === true
   configureNotify(options)
+  configureDaily(options)
   watchActivity(on, PANE)
 
   // The open items when the turn began, and whether this turn is the mod's own
@@ -894,6 +901,7 @@ export const register: Register = (on, options) => {
     startSetup($)
     others = 0
     othersAt = undefined
+    resetDaily()
     // The start waits for the first read, but not for long: a slow disk or a
     // slow git must not hold the session up. The pane and the timer wait for
     // the read itself.
@@ -1010,8 +1018,19 @@ export const register: Register = (on, options) => {
         return { text: SETTINGS_UNSAVED }
       }
     }
+    if (verb === 'digest') {
+      await closeViews($)
+      await closeAll($)
+      // Registered first, so this project is among those read even on a session's first minute.
+      await registerHere($, file)
+      await openDigest($, await projectRoot($))
+      await $.ui.open({ id: PANE, title: TITLE })
+
+      return { text: 'Digest opened in the attention pane.' }
+    }
     if (verb === 'all') {
       await closeViews($)
+      await closeDigest($)
       // Registered first, so this project is among those read even on a session's first minute.
       await registerHere($, file)
       await openAll($, await projectRoot($))
@@ -1021,15 +1040,17 @@ export const register: Register = (on, options) => {
     }
     if (verb === 'log' || verb === 'setup') {
       await closeAll($)
+      await closeDigest($)
       if (verb === 'log') await openLog($)
       else await openSetup($, await projectRoot($))
       await $.ui.open({ id: PANE, title: TITLE })
 
       return { text: verb === 'log' ? 'Decision log opened in the attention pane.' : 'Setup opened in the attention pane.' }
     }
-    if (verb !== '') return { text: 'Use /attention, /attention all, /attention mode off|partial|full, /attention log or /attention setup.' }
+    if (verb !== '') return { text: 'Use /attention, /attention all, /attention digest, /attention mode off|partial|full, /attention log or /attention setup.' }
     await closeViews($)
     await closeAll($)
+    await closeDigest($)
     await refresh($, file)
     // The pane takes the keyboard (a request: the surface grants it when the prompt is idle),
     // and the ring starts on the first open item.
@@ -1066,6 +1087,9 @@ export const register: Register = (on, options) => {
     // The all-projects view, when it is open, likewise.
     const elsewhere = await drawAll($, table)
     if (elsewhere !== undefined) return elsewhere
+    // The digest view, likewise.
+    const digest = await drawDigest($, table)
+    if (digest !== undefined) return digest
     const now = await $.clock.now()
     const state = await read($, board)
     const begun = await read($, drafts)

@@ -46,6 +46,18 @@
       "title": "Show the item's title in the notification",
       "description": "Off: the notification says only that an item is blocked and waiting on you, so nothing of the item shows on a locked screen",
       "default": true
+    },
+    "digestDaily": {
+      "type": "boolean",
+      "title": "Tell me once a day that the digest is ready",
+      "description": "Once a day, from the hour below, when the last 24 hours in this project saw activity: a toast when you are at the keyboard, or one notification through your own channel when you are away. Off: nothing is sent; /attention digest still shows it",
+      "default": true
+    },
+    "digestHour": {
+      "type": "number",
+      "title": "Hour of the daily digest",
+      "description": "The local hour, 0 to 23, from which the daily digest is delivered",
+      "default": 9
     }
   },
   "author": {
