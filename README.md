@@ -236,6 +236,8 @@ The hint line at the bottom of the pane lists only the keys the item has right n
 
 One limit: moving the keyboard to the first item when you run `/attention`, into the reply field after `r` and back on Cancel, and off a control that disappears could not be checked by the tests. Check them in a live session.
 
+The views that `/attention log`, `/attention setup` and `/attention all` open do not take the keyboard, so you type in the prompt as usual. Their Close button works by pointer; run plain `/attention` to go back to the list.
+
 ## File format
 
 The file is a JSON array. Each item is an object:
