@@ -46,7 +46,7 @@ const DEFAULT_AWAY = 10
 // and line or paragraph separator becomes a space, then runs of spaces collapse and the ends are trimmed.
 export const cleanText = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/ {2,}/g, ' ').trim()
 
-const clip = (text: string, max: number): string => {
+export const clip = (text: string, max: number): string => {
   const chars = [...text]
 
   return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : text
@@ -208,7 +208,7 @@ type Notified = { at: string; by: string; cancelled?: true }
 const notifiedKey = (root: string) => `notified:${root}`
 
 // Which items were announced, and whether the notification was taken back. Entries not whole are dropped.
-async function loadNotified($: EngineInterface, root: string): Promise<Map<string, Notified>> {
+export async function loadNotified($: EngineInterface, root: string): Promise<Map<string, Notified>> {
   const raw: unknown = await $.store.get(notifiedKey(root))
   const kept = new Map<string, Notified>()
   if (!isObject(raw)) return kept
