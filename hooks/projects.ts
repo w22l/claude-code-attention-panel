@@ -1,0 +1,257 @@
+import type { EngineInterface } from 'claude-code'
+
+import { ageOf, isOpen, parse } from './format'
+
+// The projects this person has a list in, kept in the store so every session can see
+// the others, and what the pane and the notifications read from them. Everything
+// here is read-only toward the lists themselves: only the store is written.
+export type ProjectEntry = { file: string; at: string }
+export type ViewItem = { kind: string; title: string; age?: string }
+export type ProjectView = { root: string; name: string; file: string; isCurrent: boolean; open: ViewItem[]; moreItems: number; error?: 'unreadable' }
+
+export const MAX_PROJECTS = 50
+export const KEEP_DAYS = 90
+export const REGISTER_MS = 3_600_000
+export const VIEW_PROJECTS = 20
+export const VIEW_ITEMS = 5
+
+const DAY = 86_400_000
+const MINUTE = 60_000
+const MAX_PATH = 500
+const MAX_ID = 200
+const MAX_BY = 200
+const MAX_AT = 64
+const MAX_TITLE = 60
+const MAX_KIND = 20
+const KEEP_NOTIFIED = 200
+// A list bigger than this is not read: it is no list this mod's tool wrote.
+const MAX_LIST = 2_000_000
+const DEFAULT_AWAY = 10
+
+// Item and project text is untrusted: every control character (C0 including newline and tab,
+// DEL, C1, so ESC and BEL too), format character (bidi controls, zero-width, BOM, soft hyphen)
+// and line or paragraph separator becomes a space, then runs of spaces collapse and the ends are trimmed.
+export const cleanText = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/ {2,}/g, ' ').trim()
+
+const clip = (text: string, max: number): string => {
+  const chars = [...text]
+
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : text
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const time = (at: string): number => {
+  const t = Date.parse(at)
+
+  return Number.isNaN(t) ? 0 : t
+}
+
+// A path as this mod writes it: absolute and short. A folder may be named anything, so its
+// characters are cleaned where they are drawn, not refused here.
+const isPath = (path: unknown): path is string => typeof path === 'string' && path.startsWith('/') && path.length <= MAX_PATH
+
+// An ISO time as this mod writes it: short, and a date.
+const isTime = (at: unknown): at is string => typeof at === 'string' && at.length <= MAX_AT && !Number.isNaN(Date.parse(at))
+
+// Within `ms` of now, in either direction: a stored time far in the future is not trusted to stay fresh.
+const isFresh = (at: string, now: number, ms: number): boolean => {
+  const age = now - Date.parse(at)
+
+  return age >= -ms && age <= ms
+}
+
+// One change at a time to the registry and to the notified maps, each reading the store fresh
+// inside its turn. A failed turn rejects to its own caller and does not stop the next.
+let turn: Promise<unknown> = Promise.resolve()
+
+function serial<T>(job: () => Promise<T>): Promise<T> {
+  const run = turn.then(job)
+  turn = run.catch(() => undefined)
+
+  return run
+}
+
+// The stored registry. A hand edit may have left anything in it: an entry that is not whole is
+// dropped, and the newest MAX_PROJECTS are kept. A Map, so a root such as `__proto__` is no special key.
+export async function loadProjects($: EngineInterface): Promise<Map<string, ProjectEntry>> {
+  const raw: unknown = await $.store.get('projects')
+  const kept = new Map<string, ProjectEntry>()
+  if (!isObject(raw)) return kept
+  const valid: Array<[string, ProjectEntry]> = []
+  for (const root in raw) {
+    if (!Object.prototype.hasOwnProperty.call(raw, root)) continue
+    const entry = raw[root]
+    if (!isPath(root) || !isObject(entry) || !isPath(entry.file) || !isTime(entry.at)) continue
+    valid.push([root, { file: entry.file, at: entry.at }])
+  }
+  valid.sort((a, b) => time(b[1].at) - time(a[1].at))
+  for (const [root, entry] of valid.slice(0, MAX_PROJECTS)) kept.set(root, entry)
+
+  return kept
+}
+
+// Said at a session's start, and again only when the stored time is over an hour old or the file moved.
+export async function registerProject($: EngineInterface, root: string, file: string): Promise<void> {
+  if (!isPath(root) || !isPath(file)) return
+  const now = await $.clock.now()
+  await serial(async () => {
+    const all = await loadProjects($)
+    const was = all.get(root)
+    if (was && was.file === file && isFresh(was.at, now, REGISTER_MS)) return
+    all.set(root, { file, at: new Date(now).toISOString() })
+    const kept = [...all].filter(([key, entry]) => key === root || now - time(entry.at) <= KEEP_DAYS * DAY)
+    kept.sort((a, b) => time(b[1].at) - time(a[1].at))
+    await $.store.set('projects', Object.fromEntries(kept.slice(0, MAX_PROJECTS)))
+  })
+}
+
+// What a project's list holds that is still open, or undefined when it cannot be read as a list.
+async function openItems($: EngineInterface, file: string): Promise<ReturnType<typeof parse>['items'] | undefined> {
+  try {
+    const text = String(await $.fs.read(file))
+    if (text.length > MAX_LIST) return undefined
+
+    return parse(text).items.filter(isOpen)
+  } catch {
+    return undefined
+  }
+}
+
+const nameOf = (root: string): string => {
+  const last = root.split('/').filter(part => part !== '').pop() ?? ''
+
+  return clip(cleanText(last) || cleanText(root) || '/', MAX_TITLE)
+}
+
+// One entry per file (the newest, or the current one when it shares the file), the current
+// project first, then newest `at`. `current` is the session's root or its list file.
+function arranged(all: Map<string, ProjectEntry>, current: string): Array<{ root: string; file: string; isCurrent: boolean }> {
+  const files = new Set([...all].filter(([root, entry]) => root === current || entry.file === current).map(([, entry]) => entry.file))
+  const byFile = new Map<string, { root: string; file: string; at: number; isCurrent: boolean }>()
+  for (const [root, entry] of all) {
+    const one = { root, file: entry.file, at: time(entry.at), isCurrent: files.has(entry.file) }
+    const was = byFile.get(entry.file)
+    if (!was || (root === current && was.root !== current) || (was.root !== current && one.at > was.at)) byFile.set(entry.file, one)
+  }
+
+  return [...byFile.values()]
+    .sort((a, b) => Number(b.isCurrent) - Number(a.isCurrent) || b.at - a.at)
+    .map(({ root, file, isCurrent }) => ({ root, file, isCurrent }))
+}
+
+// The projects as the pane draws them: at most VIEW_PROJECTS, read at the same time, each
+// read caught on its own so one bad list does not blank the others.
+export async function readProjects($: EngineInterface, current: string): Promise<{ projects: ProjectView[]; moreProjects: number }> {
+  const [all, now] = await Promise.all([loadProjects($), $.clock.now()])
+  const order = arranged(all, current)
+  const shown = order.slice(0, VIEW_PROJECTS)
+  const projects = await Promise.all(
+    shown.map(async ({ root, file, isCurrent }): Promise<ProjectView> => {
+      const base = { root, name: nameOf(root), file, isCurrent }
+      const items = await openItems($, file)
+      if (!items) return { ...base, open: [], moreItems: 0, error: 'unreadable' }
+      const open = items.slice(0, VIEW_ITEMS).map((one): ViewItem => {
+        const age = ageOf(one.since, now)
+
+        return { kind: clip(cleanText(String(one.kind)), MAX_KIND), title: clip(cleanText(one.title), MAX_TITLE), ...(age === undefined ? {} : { age }) }
+      })
+
+      return { ...base, open, moreItems: Math.max(0, items.length - VIEW_ITEMS) }
+    }),
+  )
+
+  return { projects, moreProjects: Math.max(0, order.length - shown.length) }
+}
+
+// How many open items the other projects hold; a list that cannot be read counts for none.
+export async function countOthers($: EngineInterface, current: string): Promise<number> {
+  const all = await loadProjects($)
+  const others = arranged(all, current).filter(one => !one.isCurrent)
+  const counts = await Promise.all(others.map(async ({ file }) => (await openItems($, file))?.length ?? 0))
+
+  return counts.reduce((sum, count) => sum + count, 0)
+}
+
+type Notified = { at: string; by: string; cancelled?: true }
+
+const notifiedKey = (root: string) => `notified:${root}`
+
+// Which items were announced, and whether the notification was taken back. Entries not whole are dropped.
+async function loadNotified($: EngineInterface, root: string): Promise<Map<string, Notified>> {
+  const raw: unknown = await $.store.get(notifiedKey(root))
+  const kept = new Map<string, Notified>()
+  if (!isObject(raw)) return kept
+  for (const id in raw) {
+    if (!Object.prototype.hasOwnProperty.call(raw, id)) continue
+    const entry = raw[id]
+    if (id === '' || id.length > MAX_ID || !isObject(entry) || !isTime(entry.at) || typeof entry.by !== 'string' || entry.by.length > MAX_BY) continue
+    kept.set(id, { at: entry.at, by: entry.by, ...(entry.cancelled === true ? { cancelled: true as const } : {}) })
+  }
+
+  return kept
+}
+
+// The newest KEEP_NOTIFIED, with `keep` always among them.
+function newest(all: Map<string, Notified>, keep: string): Record<string, Notified> {
+  const rest = [...all].filter(([id]) => id !== keep).sort((a, b) => time(b[1].at) - time(a[1].at))
+  const mine = all.get(keep)
+
+  return Object.fromEntries([...(mine ? [[keep, mine] as const] : []), ...rest.slice(0, mine ? KEEP_NOTIFIED - 1 : KEEP_NOTIFIED)])
+}
+
+// Claims the announcement of an item, reads the claim back and says whether it is this
+// session's: true once per (root, id) among the callers that share the store.
+export async function takeNotified($: EngineInterface, root: string, id: string): Promise<boolean> {
+  if (!isPath(root) || id === '' || id.length > MAX_ID) return false
+  const [me, now] = await Promise.all([$.session.id(), $.clock.now()])
+  const by = String(me).slice(0, MAX_BY)
+
+  return serial(async () => {
+    const all = await loadNotified($, root)
+    if (all.has(id)) return false
+    all.set(id, { at: new Date(now).toISOString(), by })
+    await $.store.set(notifiedKey(root), newest(all, id))
+
+    return (await loadNotified($, root)).get(id)?.by === by
+  })
+}
+
+// The notification was taken back: true the first time only, and only for an item that was announced.
+export async function markCancelled($: EngineInterface, root: string, id: string): Promise<boolean> {
+  if (!isPath(root) || id === '' || id.length > MAX_ID) return false
+
+  return serial(async () => {
+    const all = await loadNotified($, root)
+    const one = all.get(id)
+    if (!one || one.cancelled) return false
+    all.set(id, { ...one, cancelled: true })
+    await $.store.set(notifiedKey(root), newest(all, id))
+
+    return true
+  })
+}
+
+// Any session may say it was active; the store keeps the latest, at most one write a minute.
+export async function lastActiveShared($: EngineInterface): Promise<number | undefined> {
+  const raw: unknown = await $.store.get('active')
+
+  return isTime(raw) ? Date.parse(raw) : undefined
+}
+
+export async function noteActive($: EngineInterface): Promise<void> {
+  const now = await $.clock.now()
+  const was = await lastActiveShared($)
+  if (was !== undefined && now - was <= MINUTE && now - was >= -MINUTE) return
+  await $.store.set('active', new Date(now).toISOString())
+}
+
+// The minutes of silence after which the person counts as away: a number of zero or more, else ten.
+export function awayMinutesOf(raw: unknown): number {
+  const value = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw
+
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : DEFAULT_AWAY
+}
+
+// Zero minutes is always away; otherwise away once that long has passed since the last activity.
+export const isAway = (lastActive: number, now: number, minutes: number): boolean => minutes === 0 || now - lastActive >= minutes * MINUTE

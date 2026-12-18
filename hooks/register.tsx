@@ -1,8 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ActionItem, AnswerSpec, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
-import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, formatOf, isEntry, readAnswer, text } from './format'
+import type { ActionItem, AnswerType, Board, DelegationView, Draft, Drafts, Reply, StandingRule } from '../types'
+import { ANSWERS, MAX_LABEL, MAX_OPTIONS, MIN_OPTIONS, type Entry, type Format, ageOf, clean, formatOf, isEntry, isOpen, parse, readAnswer, text } from './format'
 import { markOverturned } from './log'
 import { hash } from './opinion'
 import { DEFAULTS, editSettings, isPlainName } from './personas'
@@ -101,23 +101,7 @@ const ownerOf = (key: string, items: ActionItem[]): string | null =>
   )?.id ?? null
 
 const groupOf = (item: ActionItem): Group => (KINDS.includes(item.kind) ? item.kind : 'other')
-const isOpen = (item: ActionItem): boolean => !item.done
 const today = (): string => new Date().toISOString().slice(0, 10)
-const DAY = 24 * 60 * 60 * 1000
-
-// How long an item has waited, from the date it was raised: today, then days,
-// then whole weeks from the fourteenth day. Nothing when the date is missing,
-// cannot be read, or is still to come.
-function ageOf(since: unknown, now: number): string | undefined {
-  if (typeof since !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(since)) return undefined
-  const raised = Date.parse(`${since.slice(0, 10)}T00:00:00Z`)
-  if (Number.isNaN(raised)) return undefined
-  const days = Math.floor((now - raised) / DAY)
-  if (days < 0) return undefined
-  if (days === 0) return 'today'
-
-  return days < 14 ? `${days}d` : `${Math.floor(days / 7)}w`
-}
 
 const plural = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
 
@@ -153,48 +137,6 @@ async function rawList($: EngineInterface, file: string): Promise<string | undef
   } catch {
     return undefined
   }
-}
-
-// An item as the pane draws it. The file may be edited by hand, so every field
-// the pane reads is taken only when it is of the type the pane expects: a
-// number where a sentence should be is left out, not drawn. The file itself is
-// never rewritten from this: a write starts from the entries as they are.
-function clean(one: Entry): ActionItem {
-  const str = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
-  const picked = (key: string): object => (str(one[key]) === undefined ? {} : { [key]: one[key] })
-  const responses = ['accepted', 'rejected', 'answered']
-  const hasSelected = Array.isArray(one.selected) && one.selected.every(label => typeof label === 'string')
-
-  return {
-    id: String(one.id),
-    kind: one.kind as Kind,
-    title: String(one.title),
-    ...picked('detail'),
-    ...picked('path'),
-    ...picked('since'),
-    ...picked('recommendation'),
-    ...picked('note'),
-    ...(one.done ? { done: true } : {}),
-    ...(one.answer === undefined || one.answer === null ? {} : { answer: one.answer as AnswerSpec }),
-    ...(responses.includes(one.response as string) ? { response: one.response as ActionItem['response'] } : {}),
-    ...(hasSelected ? { selected: one.selected as string[] } : {}),
-    ...picked('answeredBy'),
-    ...picked('reasoning'),
-  }
-}
-
-// An entry is an item when it has an id and a title to show. Anything else in
-// the array is counted, so the pane can say that something was left out.
-function parse(text: string): { items: ActionItem[]; skipped: number } {
-  const parsed: unknown = JSON.parse(text)
-  if (!Array.isArray(parsed)) throw new Error('not an array')
-  const items = parsed
-    .filter(
-      (one): one is Entry => isEntry(one) && typeof one.id === 'string' && one.id !== '' && typeof one.title === 'string' && one.title !== '',
-    )
-    .map(clean)
-
-  return { items, skipped: parsed.length - items.length }
 }
 
 // Every change to the list file is read-modify-write of the whole array, so the
